@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# =============================================================================
+# TERRA SCALE (Small Earth v2.3) — macOS Apple Silicon (Metal SM6) One-Click Bootstrap
+# Usage:
+#   ./Tools/bootstrap_mac.sh                 # Build Editor + Pull 17 Scans + Bind Substrate + Run 5 Gates
+#   ./Tools/bootstrap_mac.sh --with-game     # Also compile standalone Game Target (WITH_EDITOR=0)
+#   ./Tools/bootstrap_mac.sh --rebuild-maps  # Force regenerate L_WS01_VerticalSlice & L_Dev_Sandbox
+# =============================================================================
+set -euo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+UPROJECT="${PROJECT_DIR}/terrascale.uproject"
+
+UE_ROOT="${UE_ROOT:-/Users/Shared/Epic Games/UE_5.9}"
+if [[ ! -d "${UE_ROOT}" ]]; then
+  echo "[ERROR] UE 5.9 not found at '${UE_ROOT}'. Export UE_ROOT=/path/to/UE_5.9 and re-run." >&2
+  exit 1
+fi
+
+BUILD_SH="${UE_ROOT}/Engine/Build/BatchFiles/Mac/Build.sh"
+EDITOR_CMD="${UE_ROOT}/Engine/Binaries/Mac/UnrealEditor-Cmd"
+
+WITH_GAME=0
+export TERRA_REBUILD_MAPS="${TERRA_REBUILD_MAPS:-0}"
+for arg in "$@"; do
+  case "$arg" in
+    --with-game) WITH_GAME=1 ;;
+    --rebuild-maps) export TERRA_REBUILD_MAPS=1 ;;
+  esac
+done
+
+echo "==> [1/4] Compiling terrascaleEditor (Mac Development, Metal SM6)..."
+"${BUILD_SH}" terrascaleEditor Mac Development -Project="${UPROJECT}" -WaitMutex
+
+if [[ "${WITH_GAME}" -eq 1 ]]; then
+  echo "==> [1b/4] Compiling standalone Game Target terrascale (Mac Development, WITH_EDITOR=0)..."
+  # Strip any macOS iCloud/Finder xattrs on Binaries/ before Xcode post-build codesign
+  xattr -cr "${PROJECT_DIR}/Binaries" "${PROJECT_DIR}/Intermediate" 2>/dev/null || true
+  "${BUILD_SH}" terrascale Mac Development -Project="${UPROJECT}" -WaitMutex
+fi
+
+echo "==> [2/4] Pulling 17 Lossless Real-Scan Specimens from GitHub Releases (latest-specimens)..."
+"${EDITOR_CMD}" "${UPROJECT}" -run=pythonscript -script="${PROJECT_DIR}/Tools/UE5/ue5_remote_pull.py" -unattended -nop4 -nosplash -NullRHI
+
+echo "==> [3/4] Authoring/Binding 6 Master Substrate Materials & Verifying Maps..."
+"${EDITOR_CMD}" "${UPROJECT}" -run=pythonscript -script="${PROJECT_DIR}/Tools/UE5/build_ws01_world.py" -unattended -nop4 -nosplash -NullRHI
+
+echo "==> [4/4] Running 5-Gate Headless UE Automation Suite (TerraScale.Gate1..Gate5)..."
+"${EDITOR_CMD}" "${UPROJECT}" -ExecCmds="Automation RunTests TerraScale.Gate; Quit" -unattended -nop4 -nosplash -NullRHI
+
+echo ""
+echo "[SUCCESS] TERRA SCALE (Small Earth v2.3) macOS bootstrap complete!"
+echo "  - Ledger : ${PROJECT_DIR}/Saved/RemotePullLedger.json"
+echo "  - Report : ${PROJECT_DIR}/Saved/Reports/WS01_Verification_Report.md"

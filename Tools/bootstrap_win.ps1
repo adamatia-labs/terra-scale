@@ -1,0 +1,96 @@
+﻿<#
+.SYNOPSIS
+  TERRA SCALE (Small Earth v2.3) — Windows 11 (MSVC / DX12 SM6 / UE 5.9) One-Click Bootstrap
+.USAGE
+  .\Tools\bootstrap_win.ps1
+  .\Tools\bootstrap_win.ps1 -WithGame
+  .\Tools\bootstrap_win.ps1 -RebuildMaps
+#>
+param(
+    [switch]$WithGame,
+    [switch]$RebuildMaps,
+    [string]$UeRoot = $env:UE_ROOT
+)
+
+$ErrorActionPreference = "Stop"
+$ProjectDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$UProject = Join-Path $ProjectDir "terrascale.uproject"
+
+function Resolve-Ue59Root {
+    param([string]$Candidate)
+    if ($Candidate -and (Test-Path (Join-Path $Candidate "Engine\Build\BatchFiles\Build.bat"))) {
+        return $Candidate
+    }
+
+    $StandardPaths = @(
+        "C:\Program Files\Epic Games\UE_5.9",
+        "D:\Program Files\Epic Games\UE_5.9",
+        "D:\Epic Games\UE_5.9",
+        "E:\Epic Games\UE_5.9"
+    )
+    foreach ($P in $StandardPaths) {
+        if (Test-Path (Join-Path $P "Engine\Build\BatchFiles\Build.bat")) {
+            return $P
+        }
+    }
+
+    $RegKey = "HKLM:\SOFTWARE\EpicGames\Unreal Engine\5.9"
+    if (Test-Path $RegKey) {
+        $RegDir = (Get-ItemProperty -Path $RegKey -ErrorAction SilentlyContinue).InstalledDirectory
+        if ($RegDir -and (Test-Path (Join-Path $RegDir "Engine\Build\BatchFiles\Build.bat"))) {
+            return $RegDir
+        }
+    }
+
+    $LauncherDat = "C:\ProgramData\Epic\UnrealEngineLauncher\LauncherInstalled.dat"
+    if (Test-Path $LauncherDat) {
+        $Json = Get-Content $LauncherDat -Raw | ConvertFrom-Json
+        foreach ($App in $Json.InstallationList) {
+            if ($App.AppName -eq "UE_5.9" -and (Test-Path (Join-Path $App.InstallLocation "Engine\Build\BatchFiles\Build.bat"))) {
+                return $App.InstallLocation
+            }
+        }
+    }
+
+    throw "Unreal Engine 5.9 installation not found. Set `$env:UE_ROOT = 'C:\Path\To\UE_5.9' and re-run."
+}
+
+$ResolvedUe = Resolve-Ue59Root -Candidate $UeRoot
+$BuildBat = Join-Path $ResolvedUe "Engine\Build\BatchFiles\Build.bat"
+$EditorCmd = Join-Path $ResolvedUe "Engine\Binaries\Win64\UnrealEditor-Cmd.exe"
+$PullPy = Join-Path $ProjectDir "Tools\UE5\ue5_remote_pull.py"
+$BuildWorldPy = Join-Path $ProjectDir "Tools\UE5\build_ws01_world.py"
+
+Write-Host "==> Detected UE 5.9 at: $ResolvedUe" -ForegroundColor Cyan
+
+if ($RebuildMaps) {
+    $env:TERRA_REBUILD_MAPS = "1"
+}
+
+Write-Host "==> [1/4] Compiling terrascaleEditor (Win64 Development, DX12 SM6)..." -ForegroundColor Cyan
+& $BuildBat terrascaleEditor Win64 Development "-Project=$UProject" -WaitMutex
+if ($LASTEXITCODE -ne 0) { throw "terrascaleEditor Win64 build failed ($LASTEXITCODE)" }
+
+if ($WithGame) {
+    Write-Host "==> [1b/4] Compiling standalone Game Target terrascale (Win64 Development, WITH_EDITOR=0)..." -ForegroundColor Cyan
+    & $BuildBat terrascale Win64 Development "-Project=$UProject" -WaitMutex
+    if ($LASTEXITCODE -ne 0) { throw "terrascale standalone Win64 build failed ($LASTEXITCODE)" }
+}
+
+Write-Host "==> [2/4] Pulling 17 Lossless Real-Scan Specimens from GitHub Releases (latest-specimens)..." -ForegroundColor Cyan
+& $EditorCmd $UProject -run=pythonscript "-script=$PullPy" -unattended -nop4 -nosplash -NullRHI
+if ($LASTEXITCODE -ne 0) { throw "ue5_remote_pull.py failed ($LASTEXITCODE)" }
+
+Write-Host "==> [3/4] Authoring/Binding 6 Master Substrate Materials & Verifying Maps..." -ForegroundColor Cyan
+& $EditorCmd $UProject -run=pythonscript "-script=$BuildWorldPy" -unattended -nop4 -nosplash -NullRHI
+if ($LASTEXITCODE -ne 0) { throw "build_ws01_world.py failed ($LASTEXITCODE)" }
+
+Write-Host "==> [4/4] Running 5-Gate Headless UE Automation Suite (TerraScale.Gate1..Gate5)..." -ForegroundColor Cyan
+& $EditorCmd $UProject -ExecCmds="Automation RunTests TerraScale.Gate; Quit" -unattended -nop4 -nosplash -NullRHI
+if ($LASTEXITCODE -ne 0) { throw "Automation Gate Suite failed ($LASTEXITCODE)" }
+
+Write-Host ""
+Write-Host "[SUCCESS] TERRA SCALE (Small Earth v2.3) Windows Win64 bootstrap complete!" -ForegroundColor Green
+Write-Host "  - Open in Editor : $UProject"
+Write-Host "  - Ledger         : $(Join-Path $ProjectDir 'Saved\RemotePullLedger.json')"
+Write-Host "  - 5-Gate Report  : $(Join-Path $ProjectDir 'Saved\Reports\WS01_Verification_Report.md')"

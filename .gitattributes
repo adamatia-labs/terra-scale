@@ -1,0 +1,31 @@
+# TERRA SCALE (Small Earth v2.3) — Cross-Platform Git Line Ending & Binary Rules (macOS <-> Windows)
+* text=auto
+
+# Source code, configs, & Python/Shell scripts -> Unix LF everywhere
+*.h text eol=lf
+*.hpp text eol=lf
+*.cpp text eol=lf
+*.inl text eol=lf
+*.cs text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.ini text eol=lf
+*.json text eol=lf
+*.uproject text eol=lf
+*.uplugin text eol=lf
+*.md text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+
+# Windows batch & PowerShell bootstrap scripts -> Windows CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Unreal Engine binary assets
+*.uasset binary
+*.umap binary
+*.ubulk binary
+*.uexp binary
+*.png binary
+*.exr binary
