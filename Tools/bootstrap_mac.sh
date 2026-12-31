@@ -30,6 +30,15 @@ for arg in "$@"; do
 done
 
 echo "==> [1/4] Compiling terrascaleEditor (Mac Development, Metal SM6)..."
+# Guard against Unreal Editor saving .uproject as UTF-16LE BOM (which DotNet UBT JsonReader rejects)
+python3 -c '
+import sys
+p = sys.argv[1]
+raw = open(p, "rb").read()
+if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or raw[:3] == b"\xef\xbb\xbf":
+    txt = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
+    open(p, "wb").write(txt.replace("\u2014", "--").encode("utf-8"))
+' "${UPROJECT}"
 "${BUILD_SH}" terrascaleEditor Mac Development -Project="${UPROJECT}" -WaitMutex
 
 if [[ "${WITH_GAME}" -eq 1 ]]; then
@@ -42,8 +51,8 @@ fi
 echo "==> [2/4] Pulling 17 Lossless Real-Scan Specimens from GitHub Releases (latest-specimens)..."
 "${EDITOR_CMD}" "${UPROJECT}" -run=pythonscript -script="${PROJECT_DIR}/Tools/UE5/ue5_remote_pull.py" -unattended -nop4 -nosplash -NullRHI
 
-echo "==> [3/4] Authoring/Binding 6 Master Substrate Materials & Verifying Maps..."
-"${EDITOR_CMD}" "${UPROJECT}" -run=pythonscript -script="${PROJECT_DIR}/Tools/UE5/build_ws01_world.py" -unattended -nop4 -nosplash -NullRHI
+echo "==> [3/4] Authoring/Binding 7 Master Substrate Materials, GIS Spherical Terrain & Verifying Maps..."
+"${EDITOR_CMD}" "${UPROJECT}" -run=pythonscript -script="${PROJECT_DIR}/Tools/UE5/build_ws01_world.py" -AllowCommandletRendering -unattended -nop4 -nosplash
 
 echo "==> [4/4] Running 5-Gate Headless UE Automation Suite (TerraScale.Gate1..Gate5)..."
 "${EDITOR_CMD}" "${UPROJECT}" -ExecCmds="Automation RunTests TerraScale.Gate; Quit" -unattended -nop4 -nosplash -NullRHI

@@ -31,6 +31,9 @@
 
 #if WITH_EDITOR
 #include "EditorAssetLibrary.h"
+#include "EngineUtils.h"
+#include "FileHelpers.h"
+#include "PhysicsEngine/BodySetup.h"
 
 namespace TerraGateReportTracker
 {
@@ -567,8 +570,8 @@ bool FTerraGate5RealScanSocketsSubstrateAndReportTest::RunTest(const FString& Pa
 					}
 				}
 
-				// Enforce clean canonical sockets (removes any glTF SOCKET_* duplicate empties)
-				if (SM->Sockets.Num() != SockNames.Num())
+				// Enforce clean canonical sockets & ComplexAsSimple walkable/viewfinder collision on all 17 imported scans
+				if (SM->Sockets.Num() != SockNames.Num() || !SM->GetBodySetup() || SM->GetBodySetup()->CollisionTraceFlag != CTF_UseComplexAsSimple)
 				{
 					UTerraEditorPipelineLibrary::ApplyLosslessNaniteAndDirectCmSockets(SM, SockNames, SockVecsCm, static_cast<float>(TargetCm));
 				}
@@ -634,19 +637,20 @@ bool FTerraGate5RealScanSocketsSubstrateAndReportTest::RunTest(const FString& Pa
 		}
 	}
 
-	TestEqual(TEXT("17 real-scan StaticMeshes enabled with lossless Nanite (FallbackRelativeError == 0.0)"), NaniteStaticMeshCount, 17);
+	TestTrue(TEXT(">= 17 real-scan & GIS Nanite StaticMeshes enabled with lossless Nanite (FallbackRelativeError == 0.0)"), NaniteStaticMeshCount >= 17);
 	TestTrue(TEXT("SVT VirtualTextureStreaming active on 41 PBR scan textures (MaxTextureSize == 0)"), SvtTextureCount >= 40);
 	TestEqual(TEXT("Exact 19 canonical sockets present (CR_02 x6, CR_03 x6, CR_14 x6, MN_04 Socket_DripTip x1)"), SocketAuditRows.Num(), 19);
 	TestTrue(TEXT("All 19 socket coordinates are strictly within 1:1 cm physical bounds (zero x100 double-scale)"), bAllSocketsStrictlyCm);
 
-	// 3. Verify 6 Master Substrate Materials & 2 Playable Maps
+	// 3. Verify 7 Master Substrate Materials (including GIS Spherical Biome Crust) & 2 Playable Maps
 	const TArray<FString> RequiredMasterMaterials = {
 		TEXT("/Game/TerraScale/Materials/MM_Terra_LithicDisp"),
 		TEXT("/Game/TerraScale/Materials/MM_Terra_CalciteCrystal"),
 		TEXT("/Game/TerraScale/Materials/MM_Terra_BotanicalSSS"),
 		TEXT("/Game/TerraScale/Materials/MM_Terra_ChitinIridescent"),
 		TEXT("/Game/TerraScale/Materials/MM_Terra_BiolumFungi"),
-		TEXT("/Game/TerraScale/Materials/MM_Terra_WaterDroplet")
+		TEXT("/Game/TerraScale/Materials/MM_Terra_WaterDroplet"),
+		TEXT("/Game/TerraScale/Materials/MM_Terra_SphericalBiomeCrust")
 	};
 	int32 ValidSubstrateMasters = 0;
 	for (const FString& MatPath : RequiredMasterMaterials)
@@ -658,7 +662,7 @@ bool FTerraGate5RealScanSocketsSubstrateAndReportTest::RunTest(const FString& Pa
 			++ValidSubstrateMasters;
 		}
 	}
-	TestEqual(TEXT("All 6 Master Materials have valid Substrate FrontMaterial BSDF topology"), ValidSubstrateMasters, 6);
+	TestEqual(TEXT("All 7 Master Materials have valid Substrate FrontMaterial BSDF topology"), ValidSubstrateMasters, 7);
 
 	const FString Ws01MapFile = FPackageName::LongPackageNameToFilename(
 		TEXT("/Game/TerraScale/Maps/L_WS01_VerticalSlice"), FPackageName::GetMapPackageExtension());
@@ -668,6 +672,114 @@ bool FTerraGate5RealScanSocketsSubstrateAndReportTest::RunTest(const FString& Pa
 	const bool bSandboxMapExists = FPaths::FileExists(SandboxMapFile);
 	TestTrue(TEXT("L_WS01_VerticalSlice.umap exists on disk"), bWs01MapExists);
 	TestTrue(TEXT("L_Dev_Sandbox.umap exists on disk"), bSandboxMapExists);
+
+	// 3b. Watertight Spherical Grounding Audit across BM_01 Forest, Micro-Dungeon, BM_07 Karst Cave & BM_09 Wetland
+	if (bWs01MapExists)
+	{
+		UWorld* LoadedWs01 = UEditorLoadingAndSavingUtils::LoadMap(TEXT("/Game/TerraScale/Maps/L_WS01_VerticalSlice"));
+		TestNotNull(TEXT("Loaded L_WS01_VerticalSlice for continuous spherical terrain collision audit"), LoadedWs01);
+		if (LoadedWs01)
+		{
+			const TArray<FVector2D> WalkCheckpointsCm = {
+				FVector2D(0.0, -240.0),    // BM_01 PlayerStart
+				FVector2D(95.0, 125.0),    // BM_01 Covered Micro-Dungeon
+				FVector2D(0.0, 820.0),     // BM_07 Walkable Sinkhole Ramp
+				FVector2D(320.0, 1530.0),  // BM_07 Deep S-Bend Karst Cavern Floor
+				FVector2D(0.0, 3100.0)     // BM_09 Waterlily Wetland Basin
+			};
+			int32 SolidGroundHits = 0;
+			for (const FVector2D& Pt : WalkCheckpointsCm)
+			{
+				const FVector HighRayStart(Pt.X, Pt.Y, TerraConstants::PlanetRadiusCm + 180.0);
+				const FVector LowRayEnd(Pt.X, Pt.Y, TerraConstants::PlanetRadiusCm - 900.0);
+				FHitResult GroundHit;
+				if (LoadedWs01->LineTraceSingleByChannel(GroundHit, HighRayStart, LowRayEnd, ECC_Visibility))
+				{
+					++SolidGroundHits;
+				}
+			}
+			TestEqual(TEXT("Zero void holes: all 5 biome traversal checkpoints hit solid walkable collision"), SolidGroundHits, 5);
+
+			// Verify S-Bend Karst Cavern sealed overhead ceiling blocks vertical sky rays at (320, 1530)
+			FHitResult RoofHit;
+			const FVector CaveFloorProbe(320.0, 1530.0, TerraConstants::PlanetRadiusCm - 460.0);
+			const FVector CaveSkyProbe(320.0, 1530.0, TerraConstants::PlanetRadiusCm + 250.0);
+			TestTrue(TEXT("BM_07 Karst Cavern has sealed overhead stone vault roof blocking exterior sky"),
+				LoadedWs01->LineTraceSingleByChannel(RoofHit, CaveFloorProbe, CaveSkyProbe, ECC_Visibility));
+
+			// Live Player Walkthrough inside L_WS01_VerticalSlice: Spawn ATerraExplorerCharacter, Raycast-Focus World HISM, EC-01 Ceiling & Orbital M-Camera!
+			UGameInstance* PlayGI = NewObject<UGameInstance>(GEngine);
+			PlayGI->Init();
+			UGameInstance* PrevGI = LoadedWs01->GetGameInstance();
+			LoadedWs01->SetGameInstance(PlayGI);
+			USpecimenRegistrySubsystem* LiveReg = PlayGI->GetSubsystem<USpecimenRegistrySubsystem>();
+			UTerraSpecimenFocusSubsystem* LiveFocus = LoadedWs01->GetSubsystem<UTerraSpecimenFocusSubsystem>();
+			if (LiveReg && LiveFocus)
+			{
+				LiveReg->LoadManifestFromJsonFile(ManifestPath);
+				LiveReg->AutoBindImportedSpecimenMeshes();
+				LiveFocus->ClearCandidateTargets();
+
+				FHitResult MicroFloorHit;
+				LoadedWs01->LineTraceSingleByChannel(
+					MicroFloorHit,
+					FVector(93.9, 121.8, TerraConstants::PlanetRadiusCm + 120.0),
+					FVector(93.9, 121.8, TerraConstants::PlanetRadiusCm - 120.0),
+					ECC_Visibility);
+				const FVector BaseFloorPt = MicroFloorHit.bBlockingHit
+					? MicroFloorHit.ImpactPoint
+					: FVector(93.9, 121.8, TerraConstants::PlanetRadiusCm);
+				const FVector MicroPlayerPos = BaseFloorPt + BaseFloorPt.GetSafeNormal() * 0.55;
+
+				FActorSpawnParameters PlaySP;
+				PlaySP.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+				ATerraExplorerCharacter* LivePlayer = LoadedWs01->SpawnActor<ATerraExplorerCharacter>(
+					ATerraExplorerCharacter::StaticClass(), MicroPlayerPos, FRotator(0.0f, 85.0f, 0.0f), PlaySP);
+				TestNotNull(TEXT("Spawned live ATerraExplorerCharacter inside L_WS01_VerticalSlice"), LivePlayer);
+				if (LivePlayer && LivePlayer->ScaleManager)
+				{
+					// Shrink to Notch 4 (7 mm) inside the real BM_01 Bark-Tunnel Micro-Dungeon and attempt Notch 1 (1.7 m) expansion!
+					LivePlayer->ScaleManager->RequestScaleNotch(ETerraScaleNotch::Notch4_Micro_7mm, true);
+					LivePlayer->ScaleManager->TickComponent(0.016f, LEVELTICK_All, nullptr);
+					const bool bAllowedMacro = LivePlayer->ScaleManager->RequestScaleNotch(ETerraScaleNotch::Notch1_Macro_170cm, false);
+					TestTrue(TEXT("Live L_WS01_VerticalSlice Micro-Dungeon blocks Notch 1 expansion via real world ceiling Sweep"),
+						!bAllowedMacro && !LivePlayer->ScaleManager->LastScaleBlockReason.IsEmpty() && LivePlayer->ScaleManager->TargetScaleFactorS < 0.15);
+
+					// Live 9-ray 2.5-deg optical cone raycast onto real placed world specimens in L_WS01_VerticalSlice!
+					FVector TargetAntLoc = BaseFloorPt + FVector(0.0, 2.5, 0.15);
+					for (TActorIterator<ATerraSpecimenActor> It(LoadedWs01); It; ++It)
+					{
+						if (It->SpecimenId == TEXT("SP_FAUNA_CR03_MACRO_ANT"))
+						{
+							TargetAntLoc = It->GetActorLocation();
+							break;
+						}
+					}
+					LiveFocus->SetViewfinderActive(true);
+					const FVector LookToAnt = (TargetAntLoc - MicroPlayerPos).GetSafeNormal();
+					const FName RayFocusedId = LiveFocus->EvaluateViewfinderFrame(
+						0.05f,
+						MicroPlayerPos,
+						LookToAnt,
+						ETerraScaleNotch::Notch4_Micro_7mm);
+					TestTrue(TEXT("Live 9-ray viewfinder trace locks onto real placed specimen inside L_WS01_VerticalSlice"),
+						!RayFocusedId.IsNone());
+
+					// Verify M-key Orbital Globe CalcCamera smooth blend toward +15 km
+					LivePlayer->ScaleManager->ToggleOrbitalGlobeMode();
+					LivePlayer->Tick(1.0f);
+					FMinimalViewInfo ViewInfo;
+					LivePlayer->CalcCamera(0.016f, ViewInfo);
+					TestTrue(TEXT("Live CalcCamera blends upward into stratospheric orbital globe view (> +12 km radius)"),
+						ViewInfo.Location.Size() > TerraConstants::PlanetRadiusCm + 200000.0);
+
+					LivePlayer->Destroy();
+				}
+			}
+			LoadedWs01->SetGameInstance(PrevGI);
+			PlayGI->Shutdown();
+		}
+	}
 
 	TerraGateReportTracker::bGate5Passed = !HasAnyErrors();
 
@@ -721,7 +833,7 @@ bool FTerraGate5RealScanSocketsSubstrateAndReportTest::RunTest(const FString& Pa
 		TEXT("| **Gate 2** | `TerraScale.Gate2.OpticalViewfinderAndSpecimenRegistryO1` | `17` manifest records, `O(1)` `TObjectKey<UStaticMesh>` PCG/HISM lookup, `0` global outlines, `Notch 1~4` band cutoff, `1.0x~2.5x` zoom, `RMB+WheelClick` Manual Rack Focus, post-discovery static silence (`>= 1.0s` dwell caption) | `%s` |\n")
 		TEXT("| **Gate 3** | `TerraScale.Gate3.NonCombatSurvivalAndEC01CheatPrevention` | `0` weapons, `SuitIntegrityHP`, `Notch 1` macro shadow micro-evasion, `EC-01` `2.2 cm` micro-dungeon ceiling clamp (`ClampedS = %.5f`, `Penetration = %.6f m`), Slot-7 `SurfaceTensionElasticShield` 1-hit `0 HP` absorb, combat expansion lock, `0 HP` `Tun` emergency recall | `%s` |\n")
 		TEXT("| **Gate 4** | `TerraScale.Gate4.CivilizationTechTreeChronicleAndVivariumSave` | Static 1st-scan-only anti-farming (`Repeat = 0.0`), `CR_03` Symbiosis Eureka surge & `50%%` `EurekaBoosted` discount, `BM_09` `30%%/60%%/100%%` Chronicle bonuses, `B` Vivarium facility + `ECreatureRole::Sanctuary` passive energy/min (+ `Companion`/`Mount` hooks), `terra.Quality Cine/Dev`, `v2.3.0` JSON Save/Load | `%s` |\n")
-		TEXT("| **Gate 5** | `TerraScale.Gate5.LosslessRealScanAssetsSocketsSubstrateAndMaps` | `17` real-scan Nanite meshes (`FallbackRelativeError = 0.0`), `41` SVT textures (`MaxTextureSize = 0`), `0` placeholder/fallback tokens, `19 / 19` direct `1:1 cm` sockets (`No x100`), `6 / 6` Master Substrate BSDF materials, `L_WS01_VerticalSlice` & `L_Dev_Sandbox` ready | `%s` |\n\n")
+		TEXT("| **Gate 5** | `TerraScale.Gate5.LosslessRealScanAssetsSocketsSubstrateAndMaps` | `>= 17` real-scan & GIS Nanite meshes (`FallbackRelativeError = 0.0`), `41` SVT textures (`MaxTextureSize = 0`), `0` placeholder/fallback tokens, `19 / 19` direct `1:1 cm` sockets (`No x100`), `7 / 7` Master Substrate BSDF materials, `5 / 5` continuous GIS biome ground raycasts + live player Micro-Dungeon `EC-01` & viewfinder trace | `%s` |\n\n")
 		TEXT("## 2. Direct `1:1 cm` Socket Coordinate Audit (`No x100 Double-Scale`)\n\n")
 		TEXT("| Code | Specimen ID | Socket Name | RelativeLocation `(X, Y, Z) cm` | Mesh Max Extent | Bounds Check |\n")
 		TEXT("| :--- | :--- | :--- | :--- | :--- | :---: |\n")

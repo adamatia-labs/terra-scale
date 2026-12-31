@@ -2,7 +2,7 @@
 	"FileVersion": 3,
 	"EngineAssociation": "5.9",
 	"Category": "",
-	"Description": "TERRA SCALE (Small Earth v2.3) — Seamless Multi-Scale Ecology Survival, Civilization Tech Tree & Vivarium Sandbox",
+	"Description": "TERRA SCALE (Small Earth v2.3) -- Seamless Multi-Scale Ecology Survival, Civilization Tech Tree & Vivarium Sandbox",
 	"Modules": [
 		{
 			"Name": "terrascale",
@@ -36,7 +36,13 @@
 		},
 		{
 			"Name": "Interchange",
-			"Enabled": true
+			"Enabled": true,
+			"SupportedTargetPlatforms": [
+				"Win64",
+				"Linux",
+				"Mac",
+				"Android"
+			]
 		},
 		{
 			"Name": "InterchangeAssets",
@@ -47,6 +53,11 @@
 			"Enabled": true,
 			"TargetAllowList": [
 				"Editor"
+			],
+			"SupportedTargetPlatforms": [
+				"Win64",
+				"Linux",
+				"Mac"
 			]
 		},
 		{

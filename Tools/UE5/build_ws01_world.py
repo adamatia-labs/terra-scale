@@ -17,11 +17,15 @@ import unreal
 
 
 def main() -> int:
-    unreal.log("[TerraStep3Builder] Building/binding 6 Master Substrate Materials (MM_Terra_*) & 17 Specimen Instances...")
+    unreal.log("[TerraStep3Builder] Building/binding 7 Master Substrate Materials (MM_Terra_*) & 17 Specimen Instances...")
     built_mat_count = unreal.TerraEditorPipelineLibrary.build_all_master_substrate_materials_and_instances()
-    if built_mat_count < 6:
-        raise RuntimeError(f"[TerraStep3Builder] Expected >= 6 Substrate Materials/Instances, got {built_mat_count}")
+    if built_mat_count < 7:
+        raise RuntimeError(f"[TerraStep3Builder] Expected >= 7 Substrate Materials/Instances, got {built_mat_count}")
     unreal.log(f"[TerraStep3Builder] Built & bound {built_mat_count} Master Substrate Materials + Specimen Instances.")
+
+    unreal.log("[TerraStep3Builder] Ensuring continuous GIS spherical terrain crust & IOR 1.333 wetland water meshes exist...")
+    if not unreal.TerraEditorPipelineLibrary.ensure_gis_spherical_terrain_meshes():
+        raise RuntimeError("[TerraStep3Builder] Failed to generate GIS spherical terrain & water meshes!")
 
     project_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir())
     ws01_umap = os.path.join(project_dir, "Content", "TerraScale", "Maps", "L_WS01_VerticalSlice.umap")

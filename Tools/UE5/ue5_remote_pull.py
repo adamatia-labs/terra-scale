@@ -198,7 +198,11 @@ def main() -> int:
             else:
                 pending_specimens.append(spec)
 
-        if pending_specimens:
+        terrain_cache_dir = os.path.join(manifest_save_dir, "terrain")
+        os.makedirs(terrain_cache_dir, exist_ok=True)
+        need_terrain_files = not os.path.exists(os.path.join(terrain_cache_dir, "heightmap_hydro_16bit.png"))
+
+        if pending_specimens or need_terrain_files:
             tmp_bundle_zip = os.path.join(tmp_dir, "ue5_ready_bundle.zip")
             unreal.log(
                 f"[TerraRemotePull] Streaming ue5_ready_bundle.zip ({assets_by_name['ue5_ready_bundle.zip']['size']} bytes) into OS temp..."
@@ -208,6 +212,11 @@ def main() -> int:
             extract_dir = os.path.join(tmp_dir, "bundle_extracted")
             with zipfile.ZipFile(tmp_bundle_zip, "r") as zf:
                 zf.extractall(extract_dir)
+
+            for tf_name in ("heightmap_hydro_16bit.png", "biome_weightmap.png", "planetary_anchors.json", "terrain_metadata.json"):
+                src_tf = os.path.join(extract_dir, "terrain", tf_name)
+                if os.path.exists(src_tf):
+                    shutil.copy2(src_tf, os.path.join(terrain_cache_dir, tf_name))
 
             # Also import VAT Butterfly swarm texture/mesh if present in bundle
             swarm_exr = os.path.join(extract_dir, "swarm", "T_CR01_Butterfly_VAT_Pos.exr")
@@ -317,13 +326,17 @@ def main() -> int:
                     f"dim={max_dim_cm:.3f}cm (target={expected_cm:.3f}cm) | sockets={len(sock_names)} | h16={bool(imported_h16_path)}"
                 )
 
-        # Save enriched manifest for runtime USpecimenRegistrySubsystem (both Editor Saved/ and Packaged Content/TerraScale/Data/)
+        # Save enriched manifest for runtime USpecimenRegistrySubsystem (Saved/ + Packaged Content/TerraScale/Data/*.terramanifest)
+        # Note: .terramanifest avoids Unreal Editor's automatic DataTable .json import dialog on startup!
         with open(local_manifest_path, "w", encoding="utf-8") as fp:
             json.dump(manifest, fp, indent=2, ensure_ascii=False)
 
         content_data_dir = os.path.join(project_dir, "Content", "TerraScale", "Data")
         os.makedirs(content_data_dir, exist_ok=True)
-        packaged_manifest_path = os.path.join(content_data_dir, "specimen_manifest.json")
+        legacy_json = os.path.join(content_data_dir, "specimen_manifest.json")
+        if os.path.exists(legacy_json):
+            os.remove(legacy_json)
+        packaged_manifest_path = os.path.join(content_data_dir, "specimen_manifest.terramanifest")
         with open(packaged_manifest_path, "w", encoding="utf-8") as fp:
             json.dump(manifest, fp, indent=2, ensure_ascii=False)
 

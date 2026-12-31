@@ -68,6 +68,12 @@ if ($RebuildMaps) {
 }
 
 Write-Host "==> [1/4] Compiling terrascaleEditor (Win64 Development, DX12 SM6)..." -ForegroundColor Cyan
+# Guard against Unreal Editor saving .uproject as UTF-16LE BOM (which DotNet UBT JsonReader rejects)
+$RawBytes = [System.IO.File]::ReadAllBytes($UProject)
+if ($RawBytes.Length -ge 2 -and (($RawBytes[0] -eq 0xFF -and $RawBytes[1] -eq 0xFE) -or ($RawBytes[0] -eq 0xFE -and $RawBytes[1] -eq 0xFF))) {
+    $Decoded = [System.Text.Encoding]::Unicode.GetString($RawBytes) -replace "\u2014", "--"
+    [System.IO.File]::WriteAllText($UProject, $Decoded, (New-Object System.Text.UTF8Encoding($false)))
+}
 & $BuildBat terrascaleEditor Win64 Development "-Project=$UProject" -WaitMutex
 if ($LASTEXITCODE -ne 0) { throw "terrascaleEditor Win64 build failed ($LASTEXITCODE)" }
 
@@ -81,8 +87,8 @@ Write-Host "==> [2/4] Pulling 17 Lossless Real-Scan Specimens from GitHub Releas
 & $EditorCmd $UProject -run=pythonscript "-script=$PullPy" -unattended -nop4 -nosplash -NullRHI
 if ($LASTEXITCODE -ne 0) { throw "ue5_remote_pull.py failed ($LASTEXITCODE)" }
 
-Write-Host "==> [3/4] Authoring/Binding 6 Master Substrate Materials & Verifying Maps..." -ForegroundColor Cyan
-& $EditorCmd $UProject -run=pythonscript "-script=$BuildWorldPy" -unattended -nop4 -nosplash -NullRHI
+Write-Host "==> [3/4] Authoring/Binding 7 Master Substrate Materials, GIS Spherical Terrain & Verifying Maps..." -ForegroundColor Cyan
+& $EditorCmd $UProject -run=pythonscript "-script=$BuildWorldPy" -AllowCommandletRendering -unattended -nop4 -nosplash
 if ($LASTEXITCODE -ne 0) { throw "build_ws01_world.py failed ($LASTEXITCODE)" }
 
 Write-Host "==> [4/4] Running 5-Gate Headless UE Automation Suite (TerraScale.Gate1..Gate5)..." -ForegroundColor Cyan

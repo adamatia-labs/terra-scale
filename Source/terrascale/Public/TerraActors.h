@@ -240,6 +240,7 @@ public:
 	virtual void BeginPlay() override;
 	virtual void Tick(float DeltaSeconds) override;
 	virtual void SetupPlayerInputComponent(class UInputComponent* PlayerInputComponent) override;
+	virtual void CalcCamera(float DeltaTime, struct FMinimalViewInfo& OutResult) override;
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TerraScale|Camera")
 	TObjectPtr<UCineCameraComponent> MacroProbeCineCamera;
@@ -266,6 +267,19 @@ public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TerraScale|DiegeticUI")
 	int32 ActiveKnowledgeOverlayTab = 0;
 
+	/** Selected Vivarium Facility index (`0..3`) when `B` Sanctuary Builder is open. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TerraScale|DiegeticUI")
+	int32 SelectedVivariumFacilityIdx = 0;
+
+	/** Brief diegetic scan/research settlement banner (`2.8s` fade). */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TerraScale|DiegeticUI")
+	FString LastSettlementToast;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TerraScale|DiegeticUI")
+	float SettlementToastRemainingSec = 0.0f;
+
+	float OrbitalCameraBlendAlpha = 0.0f;
+
 private:
 	void MoveForward(float Value);
 	void MoveRight(float Value);
@@ -287,6 +301,8 @@ private:
 	void OnKeyToggleViewfinderV();
 	void OnKeyZoomInBracket();
 	void OnKeyZoomOutBracket();
+	void OnKeyInteractE();
+	void OnKeyVivariumRestoreG();
 	void OnKeyToggleTabOverlay();
 	void OnKeyToggleVivariumB();
 	void OnKeyToggleQualityF9();

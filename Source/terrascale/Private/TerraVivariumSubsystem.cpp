@@ -9,6 +9,9 @@
 #include "Dom/JsonValue.h"
 #include "Engine/GameInstance.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/StaticMeshActor.h"
+#include "Components/PointLightComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/Pawn.h"
@@ -56,6 +59,54 @@ bool UTerraVivariumSubsystem::PlaceVivariumFacility(
 	Placed.FacilityType = FacilityType;
 	Placed.WorldTransform = PlacementTransform;
 	PlacedFacilities.Add(Placed);
+
+	// Spawn physical real-scan biomimetic facility structure in live gameplay world
+	if (UWorld* W = GetWorld())
+	{
+		if (W->IsGameWorld())
+		{
+			const TCHAR* MeshPath = TEXT("/Game/TerraScale/Specimens/FLORA/FL_01_SP_FLORA_FL01_MOSS_CARPET/SM_FL_01_sp_flora_fl01_moss_carpet.SM_FL_01_sp_flora_fl01_moss_carpet");
+			FVector VisScale(18.0, 18.0, 22.0);
+			FLinearColor GlowCol(0.35f, 0.95f, 0.65f);
+			if (FacilityType == ETerraVivariumFacilityType::CalciteEnergyCondenser)
+			{
+				MeshPath = TEXT("/Game/TerraScale/Specimens/MINERAL_ROCK/MN_01_SP_MINERAL_MN01_CALCITE_CLUSTER/SM_MN_01_sp_mineral_mn01_calcite_cluster.SM_MN_01_sp_mineral_mn01_calcite_cluster");
+				VisScale = FVector(12.0, 12.0, 16.0);
+				GlowCol = FLinearColor(0.35f, 0.88f, 1.0f);
+			}
+			else if (FacilityType == ETerraVivariumFacilityType::MicroClimateCore)
+			{
+				MeshPath = TEXT("/Game/TerraScale/Specimens/MINERAL_ROCK/RK_02_SP_ROCK_RK02_WETLAND_MOSS_STONE/SM_RK_02_sp_rock_rk02_wetland_moss_stone.SM_RK_02_sp_rock_rk02_wetland_moss_stone");
+				VisScale = FVector(3.2, 3.2, 3.6);
+				GlowCol = FLinearColor(0.45f, 0.98f, 0.55f);
+			}
+			else if (FacilityType == ETerraVivariumFacilityType::MineralPanoramaDome)
+			{
+				MeshPath = TEXT("/Game/TerraScale/Specimens/MINERAL_ROCK/MN_02_SP_MINERAL_MN02_QUARTZ_CLUSTER/SM_MN_02_sp_mineral_mn02_quartz_cluster.SM_MN_02_sp_mineral_mn02_quartz_cluster");
+				VisScale = FVector(22.0, 22.0, 22.0);
+				GlowCol = FLinearColor(0.82f, 0.94f, 1.0f);
+			}
+
+			if (UStaticMesh* FacMesh = LoadObject<UStaticMesh>(nullptr, MeshPath))
+			{
+				FActorSpawnParameters SP;
+				SP.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+				if (AStaticMeshActor* FacActor = W->SpawnActor<AStaticMeshActor>(AStaticMeshActor::StaticClass(), PlacementTransform.GetLocation(), PlacementTransform.Rotator(), SP))
+				{
+					FacActor->GetStaticMeshComponent()->SetMobility(EComponentMobility::Movable);
+					FacActor->GetStaticMeshComponent()->SetStaticMesh(FacMesh);
+					FacActor->SetActorScale3D(VisScale);
+					auto* Glow = NewObject<UPointLightComponent>(FacActor, TEXT("VivariumEcoGlow"));
+					Glow->SetupAttachment(FacActor->GetRootComponent());
+					Glow->SetRelativeLocation(FVector(0.0f, 0.0f, 45.0f));
+					Glow->SetLightColor(GlowCol);
+					Glow->SetIntensity(950.0f);
+					Glow->SetAttenuationRadius(380.0f);
+					Glow->RegisterComponent();
+				}
+			}
+		}
+	}
 	return true;
 }
 

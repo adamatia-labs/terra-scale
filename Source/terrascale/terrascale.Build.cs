@@ -38,7 +38,8 @@ public class terrascale : ModuleRules
 			"ControlRig",
 			"PhysicsCore",
 			"RenderCore",
-			"RHI"
+			"RHI",
+			"ImageCore"
 		});
 
 		if (Target.bBuildEditor)
@@ -49,7 +50,10 @@ public class terrascale : ModuleRules
 				"MaterialEditor",
 				"EditorScriptingUtilities",
 				"AssetTools",
-				"AssetRegistry"
+				"AssetRegistry",
+				"MeshDescription",
+				"StaticMeshDescription",
+				"MeshConversion"
 			});
 		}
 	}

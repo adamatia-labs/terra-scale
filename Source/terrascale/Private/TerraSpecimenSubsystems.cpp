@@ -7,6 +7,8 @@
 #include "Engine/GameInstance.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
+#include "GameFramework/Pawn.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
@@ -137,15 +139,20 @@ void USpecimenRegistrySubsystem::Initialize(FSubsystemCollectionBase& Collection
 	Super::Initialize(Collection);
 
 	const FString SavedManifest = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("RemoteSpecimens/specimen_manifest.json"));
-	const FString ContentManifest = FPaths::Combine(FPaths::ProjectContentDir(), TEXT("TerraScale/Data/specimen_manifest.json"));
+	const FString PackagedManifest = FPaths::Combine(FPaths::ProjectContentDir(), TEXT("TerraScale/Data/specimen_manifest.terramanifest"));
+	const FString LegacyContentManifest = FPaths::Combine(FPaths::ProjectContentDir(), TEXT("TerraScale/Data/specimen_manifest.json"));
 
 	if (FPaths::FileExists(SavedManifest))
 	{
 		LoadManifestFromJsonFile(SavedManifest);
 	}
-	else if (FPaths::FileExists(ContentManifest))
+	else if (FPaths::FileExists(PackagedManifest))
 	{
-		LoadManifestFromJsonFile(ContentManifest);
+		LoadManifestFromJsonFile(PackagedManifest);
+	}
+	else if (FPaths::FileExists(LegacyContentManifest))
+	{
+		LoadManifestFromJsonFile(LegacyContentManifest);
 	}
 
 	AutoBindImportedSpecimenMeshes();
@@ -550,6 +557,110 @@ FName UTerraSpecimenFocusSubsystem::EvaluateViewfinderFrame(
 	}
 
 	const int32 ActiveNotchNumber = FTerraScaleMath::NotchToManifestNumber(CurrentNotch);
+	const double ActiveScaleS = FTerraScaleMath::GetNotchScaleFactorS(CurrentNotch);
+
+	// Live Gameplay Optical Cone Raycast: when no synthetic unit-test candidates were pre-registered,
+	// cast a 2.5-deg multi-ray optical fan into the 3D world and resolve PCG/HISM/Actor hits in O(1)!
+	TArray<FTerraOpticalCandidate> LiveCandidates;
+	const TArray<FTerraOpticalCandidate>* SourceCandidates = &RegisteredCandidates;
+
+	if (RegisteredCandidates.Num() == 0 && RegistryOverride == nullptr && GetWorld())
+	{
+		UWorld* W = GetWorld();
+		const_cast<USpecimenRegistrySubsystem*>(Registry)->AutoBindImportedSpecimenMeshes();
+
+		const float MaxTraceRangeCm = static_cast<float>(FMath::Clamp(3400.0 * FMath::Pow(ActiveScaleS, 0.72), 24.0, 3600.0));
+		FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(TerraOpticalViewfinderTrace), true);
+		for (TActorIterator<APawn> PawnIt(W); PawnIt; ++PawnIt)
+		{
+			QueryParams.AddIgnoredActor(*PawnIt);
+		}
+
+		FVector BasisRight, BasisUp;
+		SafeForward.FindBestAxisVectors(BasisRight, BasisUp);
+		const float ConeTan = FMath::Tan(FMath::DegreesToRadians(TerraConstants::OpticalConeHalfAngleDeg * 0.9f));
+
+		TSet<FName> SeenIds;
+		for (int32 RayIdx = 0; RayIdx < 9; ++RayIdx)
+		{
+			FVector RayDir = SafeForward;
+			if (RayIdx > 0)
+			{
+				const float RingScale = (RayIdx <= 4) ? 0.48f : 0.92f;
+				const float AngleRad = ((RayIdx - 1) % 4) * ( HALF_PI );
+				RayDir = (SafeForward + (BasisRight * FMath::Cos(AngleRad) + BasisUp * FMath::Sin(AngleRad)) * (ConeTan * RingScale)).GetSafeNormal();
+			}
+
+			TArray<FHitResult> Hits;
+			W->LineTraceMultiByChannel(
+				Hits,
+				CameraWorldLocationCm,
+				CameraWorldLocationCm + RayDir * MaxTraceRangeCm,
+				ECC_Visibility,
+				QueryParams);
+
+			// Also check single blocking hit on Visibility channel
+			FHitResult SingleHit;
+			if (W->LineTraceSingleByChannel(SingleHit, CameraWorldLocationCm, CameraWorldLocationCm + RayDir * MaxTraceRangeCm, ECC_Visibility, QueryParams))
+			{
+				Hits.Add(SingleHit);
+			}
+
+			for (const FHitResult& Hit : Hits)
+			{
+				FTerraSpecimenRecord HitRec;
+				if (Registry->ResolveSpecimenFromHit(Hit, HitRec) && !HitRec.SpecimenId.IsNone())
+				{
+					const FName Key = FName(*FString::Printf(TEXT("%s_%d"), *HitRec.SpecimenId.ToString(), FMath::RoundToInt(Hit.Distance * 0.2f)));
+					if (!SeenIds.Contains(Key))
+					{
+						SeenIds.Add(Key);
+						FTerraOpticalCandidate LiveCand;
+						LiveCand.SpecimenId = HitRec.SpecimenId;
+						LiveCand.WorldLocationCm = Hit.ImpactPoint.IsNearlyZero() ? Hit.Location : Hit.ImpactPoint;
+						LiveCand.BoundingRadiusCm = static_cast<float>(FMath::Max(0.25, HitRec.TargetExtentMeters * 50.0));
+						if (const ATerraSpecimenActor* SpecActor = Cast<ATerraSpecimenActor>(Hit.GetActor()))
+						{
+							LiveCand.bIsEurekaActiveNow = SpecActor->bExhibitingEurekaInteraction;
+						}
+						else
+						{
+							LiveCand.bIsEurekaActiveNow = !HitRec.EurekaInteractionTag.IsNone();
+						}
+						LiveCandidates.Add(LiveCand);
+					}
+				}
+			}
+		}
+
+		// Sub-centimeter dynamic fauna inside the 2.5-deg optical cone (`4.8 mm ~ 8.5 mm` ants/beetles between discrete fan rays)
+		const float CosConeLimit = FMath::Cos(FMath::DegreesToRadians(TerraConstants::OpticalConeHalfAngleDeg + 0.5f));
+		for (TActorIterator<ATerraSpecimenActor> SpecIt(W); SpecIt; ++SpecIt)
+		{
+			ATerraSpecimenActor* SpecActor = *SpecIt;
+			if (!SpecActor || SpecActor->SpecimenId.IsNone())
+			{
+				continue;
+			}
+			const FVector ToSpec = SpecActor->GetActorLocation() - CameraWorldLocationCm;
+			const double Dist = ToSpec.Size();
+			if (Dist > 0.05 && Dist <= MaxTraceRangeCm && (ToSpec / Dist).Dot(SafeForward) >= CosConeLimit)
+			{
+				const FName Key = FName(*FString::Printf(TEXT("%s_ACT"), *SpecActor->SpecimenId.ToString()));
+				if (!SeenIds.Contains(Key))
+				{
+					SeenIds.Add(Key);
+					FTerraOpticalCandidate LiveCand;
+					LiveCand.SpecimenId = SpecActor->SpecimenId;
+					LiveCand.WorldLocationCm = SpecActor->GetActorLocation();
+					LiveCand.BoundingRadiusCm = FMath::Max(0.25f, static_cast<float>(SpecActor->SpecimenMeshComponent->Bounds.SphereRadius));
+					LiveCand.bIsEurekaActiveNow = SpecActor->bExhibitingEurekaInteraction;
+					LiveCandidates.Add(LiveCand);
+				}
+			}
+		}
+		SourceCandidates = &LiveCandidates;
+	}
 
 	struct FScoredCandidate
 	{
@@ -563,7 +674,7 @@ FName UTerraSpecimenFocusSubsystem::EvaluateViewfinderFrame(
 
 	TArray<FScoredCandidate> Eligible;
 
-	for (const FTerraOpticalCandidate& Cand : RegisteredCandidates)
+	for (const FTerraOpticalCandidate& Cand : *SourceCandidates)
 	{
 		FTerraSpecimenRecord Rec;
 		if (!Registry->GetSpecimenRecord(Cand.SpecimenId, Rec))

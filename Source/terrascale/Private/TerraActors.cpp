@@ -332,6 +332,9 @@ ATerraMicroDungeonCeilingVolume::ATerraMicroDungeonCeilingVolume()
 	OverheadCeilingSlabMesh->SetRelativeLocation(FVector(0.0f, 0.0f, InteriorClearanceHeightCm + 2.5f));
 	OverheadCeilingSlabMesh->SetRelativeScale3D(FVector(0.55f, 0.55f, 0.05f));
 	OverheadCeilingSlabMesh->SetCollisionProfileName(TEXT("BlockAll"));
+	// Physics ceiling blocker only: visible roof is real photogrammetry FL_03 Weathered Bark (zero debug cubes on screen)
+	OverheadCeilingSlabMesh->SetVisibility(false);
+	OverheadCeilingSlabMesh->SetHiddenInGame(true);
 }
 
 ATerraKarstCaveZoneVolume::ATerraKarstCaveZoneVolume()
@@ -434,6 +437,8 @@ void ATerraExplorerCharacter::SetupPlayerInputComponent(UInputComponent* PlayerI
 	PlayerInputComponent->BindKey(EKeys::R, IE_Pressed, this, &ATerraExplorerCharacter::OnMiddleMousePressed);
 
 	PlayerInputComponent->BindKey(EKeys::M, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyOrbitalGlobeM);
+	PlayerInputComponent->BindKey(EKeys::E, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyInteractE);
+	PlayerInputComponent->BindKey(EKeys::G, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyVivariumRestoreG);
 	PlayerInputComponent->BindKey(EKeys::Tab, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyToggleTabOverlay);
 	PlayerInputComponent->BindKey(EKeys::B, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyToggleVivariumB);
 	PlayerInputComponent->BindKey(EKeys::F9, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyToggleQualityF9);
@@ -550,6 +555,17 @@ void ATerraExplorerCharacter::OnKeyToggleViewfinderV()
 
 void ATerraExplorerCharacter::OnKeyZoomInBracket()
 {
+	if (UGameInstance* GI = GetGameInstance())
+	{
+		if (UTerraVivariumSubsystem* Viv = GI->GetSubsystem<UTerraVivariumSubsystem>())
+		{
+			if (Viv->bVivariumBuilderModeOpen)
+			{
+				SelectedVivariumFacilityIdx = (SelectedVivariumFacilityIdx + 1) % 4;
+				return;
+			}
+		}
+	}
 	if (UWorld* W = GetWorld())
 	{
 		if (UTerraSpecimenFocusSubsystem* FocusSub = W->GetSubsystem<UTerraSpecimenFocusSubsystem>())
@@ -561,11 +577,134 @@ void ATerraExplorerCharacter::OnKeyZoomInBracket()
 
 void ATerraExplorerCharacter::OnKeyZoomOutBracket()
 {
+	if (UGameInstance* GI = GetGameInstance())
+	{
+		if (UTerraVivariumSubsystem* Viv = GI->GetSubsystem<UTerraVivariumSubsystem>())
+		{
+			if (Viv->bVivariumBuilderModeOpen)
+			{
+				SelectedVivariumFacilityIdx = (SelectedVivariumFacilityIdx + 3) % 4;
+				return;
+			}
+		}
+	}
 	if (UWorld* W = GetWorld())
 	{
 		if (UTerraSpecimenFocusSubsystem* FocusSub = W->GetSubsystem<UTerraSpecimenFocusSubsystem>())
 		{
 			FocusSub->AdjustOpticalZoom(-0.25f);
+		}
+	}
+}
+
+void ATerraExplorerCharacter::OnKeyInteractE()
+{
+	UGameInstance* GI = GetGameInstance();
+	UWorld* W = GetWorld();
+	if (!GI || !W)
+	{
+		return;
+	}
+
+	UTerraTechTreeSubsystem* Tech = GI->GetSubsystem<UTerraTechTreeSubsystem>();
+	UTerraVivariumSubsystem* Viv = GI->GetSubsystem<UTerraVivariumSubsystem>();
+
+	// 1) If Vivarium Builder (`B`) is open: build selected Eco-Facility right in front of the player!
+	if (Viv && Viv->bVivariumBuilderModeOpen)
+	{
+		const ETerraVivariumFacilityType FacType = static_cast<ETerraVivariumFacilityType>(SelectedVivariumFacilityIdx % 4);
+		const FVector PlacePos = GetActorLocation() + MacroProbeCineCamera->GetForwardVector() * 180.0f;
+		if (Viv->PlaceVivariumFacility(FacType, FTransform(GetActorRotation(), PlacePos)))
+		{
+			LastSettlementToast = TEXT("비바리움 생태 설비 배치 완료!");
+			SettlementToastRemainingSec = 3.0f;
+		}
+		else
+		{
+			LastSettlementToast = TEXT("설비 배치 불가 (거점 구역 진입·테크 해금·생태 에너지 확인)");
+			SettlementToastRemainingSec = 2.6f;
+		}
+		return;
+	}
+
+	// 2) If Tech Tree (`Tab 1/3`) is open: research the first affordable Unlocked / EurekaBoosted Tech Node!
+	if (Tech && ActiveKnowledgeOverlayTab == 1)
+	{
+		for (const auto& Pair : Tech->GetAllTechNodes())
+		{
+			const FTerraTechNode& Node = Pair.Value;
+			if (Node.State == ETerraTechNodeState::EurekaBoosted || Node.State == ETerraTechNodeState::Unlocked)
+			{
+				if (Tech->ResearchTechNode(Node.NodeId))
+				{
+					if (Node.GrantedSuitModule != ETerraSuitModuleId::None && SurvivalComponent)
+					{
+						SurvivalComponent->EquipSuitModule(Node.GrantedSuitSlot, Node.GrantedSuitModule);
+					}
+					LastSettlementToast = FString::Printf(TEXT("연구 완료: %s"), *Node.TitleKR);
+					SettlementToastRemainingSec = 3.2f;
+					return;
+				}
+			}
+		}
+		LastSettlementToast = TEXT("연구 가능한 해금 노드가 없거나 생태 에너지가 부족합니다.");
+		SettlementToastRemainingSec = 2.5f;
+	}
+}
+
+void ATerraExplorerCharacter::OnKeyVivariumRestoreG()
+{
+	UGameInstance* GI = GetGameInstance();
+	UWorld* W = GetWorld();
+	if (!GI || !W)
+	{
+		return;
+	}
+
+	UTerraTechTreeSubsystem* Tech = GI->GetSubsystem<UTerraTechTreeSubsystem>();
+	UTerraVivariumSubsystem* Viv = GI->GetSubsystem<UTerraVivariumSubsystem>();
+	USpecimenRegistrySubsystem* Reg = GI->GetSubsystem<USpecimenRegistrySubsystem>();
+	if (!Tech || !Viv || !Reg || !Viv->bVivariumBuilderModeOpen)
+	{
+		return;
+	}
+
+	for (const FName& SpecId : Tech->GetDiscoveredSpecimens())
+	{
+		FTerraSpecimenRecord Rec;
+		if (Reg->GetSpecimenRecord(SpecId, Rec) && Rec.Domain == ETerraSpecimenDomain::FAUNA)
+		{
+			const FVector ReleasePos = GetActorLocation() + MacroProbeCineCamera->GetForwardVector() * 140.0f;
+			if (Viv->RestoreCreatureInSanctuary(W, SpecId, ReleasePos))
+			{
+				LastSettlementToast = FString::Printf(TEXT("비바리움 생물 복원·방사: %s (+%.0f 에너지/분)"), *Rec.CommonNameKR, Rec.VivariumPassiveEnergyPerMinute);
+				SettlementToastRemainingSec = 3.2f;
+				return;
+			}
+		}
+	}
+	LastSettlementToast = TEXT("복원 가능한 발견 동물 표본이 없거나 거점 구역 밖입니다.");
+	SettlementToastRemainingSec = 2.5f;
+}
+
+void ATerraExplorerCharacter::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
+{
+	Super::CalcCamera(DeltaTime, OutResult);
+	if (MacroProbeCineCamera)
+	{
+		MacroProbeCineCamera->GetCameraView(DeltaTime, OutResult);
+	}
+
+	if (ScaleManager && (ScaleManager->bIsInOrbitalGlobeMode || OrbitalCameraBlendAlpha > 0.001f))
+	{
+		const FTransform OrbitalTf = ScaleManager->ComputeOrbitalGlobeCameraTransform();
+		const float Alpha = FMath::InterpEaseInOut(0.0f, 1.0f, OrbitalCameraBlendAlpha, 2.2f);
+		OutResult.Location = FMath::Lerp(OutResult.Location, OrbitalTf.GetLocation(), Alpha);
+		OutResult.Rotation = FQuat::Slerp(OutResult.Rotation.Quaternion(), OrbitalTf.GetRotation(), Alpha).Rotator();
+		OutResult.FOV = FMath::Lerp(OutResult.FOV, 62.0f, Alpha);
+		if (Alpha > 0.15f)
+		{
+			OutResult.PostProcessSettings.bOverride_DepthOfFieldFstop = false;
 		}
 	}
 }
@@ -605,6 +744,13 @@ void ATerraExplorerCharacter::Tick(float DeltaSeconds)
 	if (!W)
 	{
 		return;
+	}
+
+	const float TargetOrbitalAlpha = ScaleManager->bIsInOrbitalGlobeMode ? 1.0f : 0.0f;
+	OrbitalCameraBlendAlpha = FMath::FInterpTo(OrbitalCameraBlendAlpha, TargetOrbitalAlpha, DeltaSeconds, 3.2f);
+	if (SettlementToastRemainingSec > 0.0f)
+	{
+		SettlementToastRemainingSec = FMath::Max(0.0f, SettlementToastRemainingSec - DeltaSeconds);
 	}
 
 	// Update zone flags (Karst Cave & Vivarium Sanctuary)
@@ -670,11 +816,34 @@ void ATerraExplorerCharacter::Tick(float DeltaSeconds)
 				{
 					if (UTerraTechTreeSubsystem* Tech = GI->GetSubsystem<UTerraTechTreeSubsystem>())
 					{
-						Tech->CompleteFocusedScan(
+						const FTerraScanSettlementResult Res = Tech->CompleteFocusedScan(
 							LockedId,
 							FocusSub->bLockedTargetHasEureka,
 							bInCave,
 							FocusSub->LockedSpecimenDistanceCm * 0.01f);
+
+						if (USpecimenRegistrySubsystem* Reg = GI->GetSubsystem<USpecimenRegistrySubsystem>())
+						{
+							FTerraSpecimenRecord Rec;
+							if (Reg->GetSpecimenRecord(LockedId, Rec) && Rec.bSilenceAfterDiscovery)
+							{
+								FocusSub->MarkStaticSpecimenSilenced(LockedId);
+							}
+						}
+
+						if (Res.bEurekaTriggered)
+						{
+							LastSettlementToast = FString::Printf(TEXT("[유레카 포착!] +%0.f 생태 에너지 & 연구 50%% 가속!"), Res.AwardedBioEnergy);
+						}
+						else if (Res.AwardedBioEnergy > 0.0f)
+						{
+							LastSettlementToast = FString::Printf(TEXT("표본 스캔 완료: +%.0f 생태 에너지"), Res.AwardedBioEnergy);
+						}
+						else
+						{
+							LastSettlementToast = TEXT("기기록 정적 표본 (최초 1회 정산 완료)");
+						}
+						SettlementToastRemainingSec = 3.0f;
 					}
 				}
 			}
@@ -701,6 +870,12 @@ void ATerraDiegeticHUD::DrawHUD()
 		return;
 	}
 
+	UFont* HudFont = LoadObject<UFont>(nullptr, TEXT("/Engine/EngineFonts/Roboto.Roboto"));
+	if (!HudFont)
+	{
+		HudFont = GEngine->GetMediumFont();
+	}
+
 	const float CX = Canvas->ClipX * 0.5f;
 	const float CY = Canvas->ClipY * 0.5f;
 
@@ -709,34 +884,67 @@ void ATerraDiegeticHUD::DrawHUD()
 	{
 		const float Alpha = Explorer->SurvivalComponent->DiegeticVisorCrackIntensity * 0.35f;
 		const FLinearColor WarnTint(0.88f, 0.16f, 0.18f, Alpha);
-		DrawRect(WarnTint, 0.0f, 0.0f, Canvas->ClipX, 10.0f);
-		DrawRect(WarnTint, 0.0f, Canvas->ClipY - 10.0f, Canvas->ClipX, 10.0f);
+		DrawRect(WarnTint, 0.0f, 0.0f, Canvas->ClipX, 12.0f);
+		DrawRect(WarnTint, 0.0f, Canvas->ClipY - 12.0f, Canvas->ClipX, 12.0f);
 	}
 
-	// 2. 1.5s Fading Scale-Silhouette Indicator ONLY during Notch 1..4 transition
-	if (Explorer->ScaleManager && Explorer->ScaleManager->DiegeticSilhouetteRemainingSec > 0.01f)
+	// 1b. Brief EC-01 Physical Ceiling / Combat Expansion Block warning if triggered
+	if (Explorer->ScaleManager && !Explorer->ScaleManager->LastScaleBlockReason.IsEmpty() && Explorer->ScaleManager->DiegeticSilhouetteRemainingSec > 0.05f)
 	{
-		const int32 NotchNum = FTerraScaleMath::NotchToManifestNumber(Explorer->ScaleManager->CurrentNotch);
-		const double EyeMeters = FTerraScaleMath::GetNotchEyeHeightMeters(Explorer->ScaleManager->CurrentNotch);
-		const FString ScaleLabel = (EyeMeters >= 0.1)
-			? FString::Printf(TEXT("NOTCH %d  |  %.2f m"), NotchNum, EyeMeters)
-			: FString::Printf(TEXT("NOTCH %d  |  %.1f mm"), NotchNum, EyeMeters * 1000.0);
-		DrawText(ScaleLabel, FLinearColor(0.82f, 0.94f, 1.0f, 0.85f), CX - 56.0f, CY + 54.0f, GEngine->GetSmallFont(), 1.0f);
+		DrawText(
+			FString::Printf(TEXT("[확대 제한] %s"), *Explorer->ScaleManager->LastScaleBlockReason),
+			FLinearColor(1.0f, 0.52f, 0.28f, 0.92f),
+			CX - 140.0f,
+			CY + 82.0f,
+			HudFont,
+			0.90f);
 	}
 
-	// 3. RMB Single Central Golden Optical Focus Ring (1.5px, 0 global glow) & >=1.0s Silent Documentary Caption
+	// 2. 1.5s Fading Scale-Silhouette Indicator ONLY during Notch 1..4 transition (or Orbital Globe view)
+	if (Explorer->ScaleManager && (Explorer->ScaleManager->DiegeticSilhouetteRemainingSec > 0.01f || Explorer->ScaleManager->bIsInOrbitalGlobeMode))
+	{
+		FString ScaleLabel;
+		if (Explorer->ScaleManager->bIsInOrbitalGlobeMode)
+		{
+			ScaleLabel = Explorer->ScaleManager->bSubterraneanCrustCutawayActive
+				? TEXT("ORBITAL GLOBE (+15.0 km)  |  지하 카르스트 지각 단면 투시 ON")
+				: TEXT("ORBITAL GLOBE (+15.0 km)  |  성층권 구면 지구본 뷰 [M: 복귀]");
+		}
+		else
+		{
+			const int32 NotchNum = FTerraScaleMath::NotchToManifestNumber(Explorer->ScaleManager->CurrentNotch);
+			const double EyeMeters = FTerraScaleMath::GetNotchEyeHeightMeters(Explorer->ScaleManager->CurrentNotch);
+			ScaleLabel = (EyeMeters >= 0.1)
+				? FString::Printf(TEXT("NOTCH %d  |  눈높이 %.2f m"), NotchNum, EyeMeters)
+				: FString::Printf(TEXT("NOTCH %d  |  눈높이 %.1f mm %s"), NotchNum, EyeMeters * 1000.0, NotchNum == 4 ? TEXT("(360° 표면 접착)") : TEXT(""));
+		}
+		DrawText(ScaleLabel, FLinearColor(0.82f, 0.94f, 1.0f, 0.90f), CX - 110.0f, CY + 54.0f, HudFont, 0.95f);
+	}
+
+	// 2b. Scan / Research / Vivarium Settlement Toast (`2.8s` fade)
+	if (Explorer->SettlementToastRemainingSec > 0.01f && !Explorer->LastSettlementToast.IsEmpty())
+	{
+		const float ToastAlpha = FMath::Min(1.0f, Explorer->SettlementToastRemainingSec);
+		DrawRect(FLinearColor(0.03f, 0.07f, 0.06f, 0.78f * ToastAlpha), CX - 220.0f, 44.0f, 440.0f, 36.0f);
+		DrawText(Explorer->LastSettlementToast, FLinearColor(0.52f, 0.98f, 0.76f, ToastAlpha), CX - 200.0f, 52.0f, HudFont, 0.95f);
+	}
+
+	// 3. RMB / `V` Single Central Golden Optical Focus Ring (1.5px, 0 global glow), 1.2s Scan Arc & >=1.0s Documentary Caption
 	if (UWorld* W = GetWorld())
 	{
 		if (const UTerraSpecimenFocusSubsystem* FocusSub = W->GetSubsystem<UTerraSpecimenFocusSubsystem>())
 		{
 			if (FocusSub->bViewfinderActiveRMB)
 			{
-				const FLinearColor GoldRing(0.96f, 0.77f, 0.32f, FocusSub->LockedSpecimenId.IsNone() ? 0.45f : 0.92f);
-				const float Radius = 26.0f;
-				for (int32 Seg = 0; Seg < 24; ++Seg)
+				const bool bLocked = !FocusSub->LockedSpecimenId.IsNone();
+				const FLinearColor GoldRing = FocusSub->bLockedTargetHasEureka
+					? FLinearColor(0.32f, 0.98f, 0.82f, 0.96f)
+					: FLinearColor(0.96f, 0.77f, 0.32f, bLocked ? 0.94f : 0.45f);
+				const float Radius = bLocked ? 24.0f : 28.0f;
+				for (int32 Seg = 0; Seg < 32; ++Seg)
 				{
-					const float A0 = (static_cast<float>(Seg) / 24.0f) * TWO_PI;
-					const float A1 = (static_cast<float>(Seg + 1) / 24.0f) * TWO_PI;
+					const float A0 = (static_cast<float>(Seg) / 32.0f) * TWO_PI;
+					const float A1 = (static_cast<float>(Seg + 1) / 32.0f) * TWO_PI;
 					DrawLine(
 						CX + FMath::Cos(A0) * Radius,
 						CY + FMath::Sin(A0) * Radius,
@@ -746,10 +954,42 @@ void ATerraDiegeticHUD::DrawHUD()
 						1.5f);
 				}
 
+				// 1.2s LMB Focused Scan Charge Arc
+				if (Explorer->bFocusedScanChargingLMB && bLocked)
+				{
+					const float Ratio = FMath::Clamp(Explorer->FocusedScanChargeSeconds / TerraConstants::FocusedScanDurationSec, 0.0f, 1.0f);
+					const int32 ArcSegs = FMath::RoundToInt(Ratio * 32.0f);
+					const float OuterR = Radius + 6.0f;
+					for (int32 Seg = 0; Seg < ArcSegs; ++Seg)
+					{
+						const float A0 = -HALF_PI + (static_cast<float>(Seg) / 32.0f) * TWO_PI;
+						const float A1 = -HALF_PI + (static_cast<float>(Seg + 1) / 32.0f) * TWO_PI;
+						DrawLine(
+							CX + FMath::Cos(A0) * OuterR,
+							CY + FMath::Sin(A0) * OuterR,
+							CX + FMath::Cos(A1) * OuterR,
+							CY + FMath::Sin(A1) * OuterR,
+							FLinearColor(1.0f, 0.92f, 0.48f, 1.0f),
+							2.6f);
+					}
+				}
+
+				const FString OpticsMeta = FString::Printf(
+					TEXT("%.2fx  |  %s  |  %.2f m"),
+					FocusSub->OpticalZoomMultiplier,
+					FocusSub->bManualRackFocusEnabled ? TEXT("RACK FOCUS [R]") : TEXT("AF"),
+					FocusSub->LockedSpecimenDistanceCm * 0.01f);
+				DrawText(OpticsMeta, FLinearColor(0.90f, 0.88f, 0.78f, 0.75f), CX - 78.0f, CY + 36.0f, HudFont, 0.80f);
+
 				if (FocusSub->bDocumentaryCaptionVisible)
 				{
-					const FString Caption = FString::Printf(TEXT("%s  —  %s"), *FocusSub->ActiveCaptionTitleKR, *FocusSub->ActiveCaptionScientific);
-					DrawText(Caption, FLinearColor(1.0f, 0.96f, 0.86f, 0.95f), CX - 140.0f, Canvas->ClipY - 72.0f, GEngine->GetMediumFont(), 1.0f);
+					DrawRect(FLinearColor(0.02f, 0.03f, 0.04f, 0.68f), CX - 260.0f, Canvas->ClipY - 92.0f, 520.0f, 44.0f);
+					const FString Caption = FString::Printf(
+						TEXT("%s  —  %s %s"),
+						*FocusSub->ActiveCaptionTitleKR,
+						*FocusSub->ActiveCaptionScientific,
+						FocusSub->bLockedTargetHasEureka ? TEXT(" [유레카 행동 포착!]") : TEXT(""));
+					DrawText(Caption, FLinearColor(1.0f, 0.96f, 0.86f, 0.96f), CX - 242.0f, Canvas->ClipY - 81.0f, HudFont, 0.95f);
 				}
 			}
 		}
@@ -758,25 +998,165 @@ void ATerraDiegeticHUD::DrawHUD()
 	// 4. Toggled `Tab` 3-Tab Knowledge Overlay (1: Civilization Tech Tree, 2: Constellation Codex, 3: Biome Chronicle)
 	if (Explorer->ActiveKnowledgeOverlayTab > 0)
 	{
-		DrawRect(FLinearColor(0.03f, 0.05f, 0.08f, 0.84f), 48.0f, 48.0f, 520.0f, 320.0f);
+		DrawRect(FLinearColor(0.03f, 0.05f, 0.08f, 0.88f), 44.0f, 44.0f, 620.0f, 430.0f);
 		static const TCHAR* TabNames[4] = {
 			TEXT(""),
-			TEXT("[TAB 1/3] CIVILIZATION BIOMIMETIC TECH TREE"),
-			TEXT("[TAB 2/3] UNIVERSAL CONSTELLATION CODEX"),
-			TEXT("[TAB 3/3] BIOME EXPLORATION CHRONICLE (30% / 60% / 100%)")
+			TEXT("[TAB 1/3] 문명식 생체모방 테크 트리  (E: 연구 실행)"),
+			TEXT("[TAB 2/3] 만물 성좌도 도감 (실스캔 표본 기록)"),
+			TEXT("[TAB 3/3] 바이옴 탐사록 (30% / 60% / 100% 영구 내실 보상)")
 		};
-		DrawText(TabNames[Explorer->ActiveKnowledgeOverlayTab], FLinearColor(0.96f, 0.77f, 0.32f, 1.0f), 68.0f, 64.0f, GEngine->GetMediumFont(), 1.0f);
+		DrawText(TabNames[Explorer->ActiveKnowledgeOverlayTab], FLinearColor(0.96f, 0.77f, 0.32f, 1.0f), 64.0f, 58.0f, HudFont, 1.05f);
 
 		if (UGameInstance* GI = GetGameInstance())
 		{
-			if (const UTerraTechTreeSubsystem* Tech = GI->GetSubsystem<UTerraTechTreeSubsystem>())
+			const UTerraTechTreeSubsystem* Tech = GI->GetSubsystem<UTerraTechTreeSubsystem>();
+			const USpecimenRegistrySubsystem* Reg = GI->GetSubsystem<USpecimenRegistrySubsystem>();
+			if (Tech)
 			{
 				const FString Stats = FString::Printf(
-					TEXT("Bio-Energy: %.1f / %.1f   |   Codex Discovered: %d"),
+					TEXT("생태 에너지: %.1f / %.1f   |   도감 발견: %d / %d   |   슈트 내구도(HP): %.0f / %.0f"),
 					Tech->CurrentBioEnergy,
 					Tech->MaxBioEnergyCapacity,
-					Tech->GetDiscoveredSpecimenCount());
-				DrawText(Stats, FLinearColor::White, 68.0f, 96.0f, GEngine->GetSmallFont(), 1.0f);
+					Tech->GetDiscoveredSpecimenCount(),
+					Reg ? Reg->GetTotalSpecimenCount() : 17,
+					Explorer->SurvivalComponent ? Explorer->SurvivalComponent->SuitIntegrityHP : 100.0f,
+					Explorer->SurvivalComponent ? Explorer->SurvivalComponent->GetMaxSuitIntegrityHP() : 100.0f);
+				DrawText(Stats, FLinearColor(0.84f, 0.94f, 1.0f, 1.0f), 64.0f, 90.0f, HudFont, 0.88f);
+
+				float RowY = 126.0f;
+				if (Explorer->ActiveKnowledgeOverlayTab == 1)
+				{
+					for (const auto& Pair : Tech->GetAllTechNodes())
+					{
+						const FTerraTechNode& Node = Pair.Value;
+						FString StateTag = TEXT("[잠김]");
+						FLinearColor RowCol(0.55f, 0.58f, 0.62f, 0.95f);
+						if (Node.State == ETerraTechNodeState::Researched)
+						{
+							StateTag = TEXT("[완료]");
+							RowCol = FLinearColor(0.45f, 0.96f, 0.68f, 1.0f);
+						}
+						else if (Node.State == ETerraTechNodeState::EurekaBoosted)
+						{
+							StateTag = TEXT("[유레카 50% 가속]");
+							RowCol = FLinearColor(0.32f, 0.96f, 0.95f, 1.0f);
+						}
+						else if (Node.State == ETerraTechNodeState::Unlocked)
+						{
+							StateTag = TEXT("[연구 가능]");
+							RowCol = FLinearColor(0.98f, 0.84f, 0.42f, 1.0f);
+						}
+						const float EffCost = Tech->GetEffectiveNodeEnergyCost(Node.NodeId);
+						DrawText(
+							FString::Printf(TEXT("T%d %s %s (%.0f E)"), Node.Tier, *StateTag, *Node.TitleKR, EffCost),
+							RowCol,
+							64.0f,
+							RowY,
+							HudFont,
+							0.84f);
+						RowY += 26.0f;
+						if (RowY > 440.0f) break;
+					}
+				}
+				else if (Explorer->ActiveKnowledgeOverlayTab == 2 && Reg)
+				{
+					if (Tech->GetDiscoveredSpecimens().Num() == 0)
+					{
+						DrawText(TEXT("아직 기록된 표본이 없습니다. [V] 또는 [우클릭] 뷰파인더 조준 후 [좌클릭 1.2초]로 스캔하세요."),
+							FLinearColor(0.8f, 0.82f, 0.86f, 0.9f), 64.0f, RowY, HudFont, 0.85f);
+					}
+					for (const FName& DiscId : Tech->GetDiscoveredSpecimens())
+					{
+						FTerraSpecimenRecord Rec;
+						if (Reg->GetSpecimenRecord(DiscId, Rec))
+						{
+							DrawText(
+								FString::Printf(TEXT("• [%s] %s (%s)  —  Notch %d~%d"),
+									*Rec.CreatureOrAssetCode.ToString(), *Rec.CommonNameKR, *Rec.ScientificName, Rec.OptimalNotchMin, Rec.OptimalNotchMax),
+								FLinearColor(0.92f, 0.96f, 0.88f, 1.0f),
+								64.0f,
+								RowY,
+								HudFont,
+								0.84f);
+							RowY += 24.0f;
+							if (RowY > 440.0f) break;
+						}
+					}
+				}
+				else if (Explorer->ActiveKnowledgeOverlayTab == 3)
+				{
+					const TArray<FName> Biomes = {
+						TEXT("BM_01_TEMPERATE_FOREST"),
+						TEXT("BM_07_KARST_CAVE"),
+						TEXT("BM_09_WATERLILY_WETLAND")
+					};
+					for (const FName& BId : Biomes)
+					{
+						const FTerraBiomeChronicleProgress Prog = Tech->GetBiomeChronicleProgress(BId);
+						DrawText(
+							FString::Printf(TEXT("• %s : %d / %d (%.0f%%)   |   30%%:%s  60%%:%s  100%%:%s"),
+								*BId.ToString(),
+								Prog.DiscoveredCount,
+								Prog.TotalCount,
+								Prog.CompletionRatio * 100.0f,
+								Prog.bMilestone30Claimed ? TEXT("ON") : TEXT("-"),
+								Prog.bMilestone60Claimed ? TEXT("ON") : TEXT("-"),
+								Prog.bMilestone100Claimed ? TEXT("ON") : TEXT("-")),
+							FLinearColor(0.88f, 0.94f, 1.0f, 1.0f),
+							64.0f,
+							RowY,
+							HudFont,
+							0.86f);
+						RowY += 36.0f;
+					}
+				}
+			}
+		}
+	}
+
+	// 5. Toggled `B` Base Vivarium Sanctuary Builder Overlay
+	if (UGameInstance* GI = GetGameInstance())
+	{
+		if (const UTerraVivariumSubsystem* Viv = GI->GetSubsystem<UTerraVivariumSubsystem>())
+		{
+			if (Viv->bVivariumBuilderModeOpen)
+			{
+				static const TCHAR* FacNames[4] = {
+					TEXT("솔이끼 이슬 회복 포드 (HP 자동 회복)"),
+					TEXT("방해석 에너지 응축·증폭기 (순환 효율 증폭)"),
+					TEXT("미소 기후 보호 코어 (거점 기후 안정화)"),
+					TEXT("현무암·방해석 파노라마 돔 (거점 건축)")
+				};
+				const int32 Idx = Explorer->SelectedVivariumFacilityIdx % 4;
+				const float Cost = Viv->GetFacilityBuildEnergyCost(static_cast<ETerraVivariumFacilityType>(Idx));
+
+				DrawRect(FLinearColor(0.03f, 0.08f, 0.06f, 0.88f), Canvas->ClipX - 520.0f, 44.0f, 476.0f, 168.0f);
+				DrawText(TEXT("[B] 거점 비바리움 제작 & 생태 방사"), FLinearColor(0.52f, 0.98f, 0.76f, 1.0f), Canvas->ClipX - 502.0f, 56.0f, HudFont, 1.0f);
+				DrawText(
+					FString::Printf(TEXT("거점 구역: %s   |   자동 순환: +%.1f 에너지/분   |   설비: %d개 / 방사 생물: %d마리"),
+						Viv->bPlayerInsideSanctuaryVolume ? TEXT("진입 (배치 가능)") : TEXT("거점 밖"),
+						Viv->ComputeTotalPassiveBioEnergyPerMinute(),
+						Viv->PlacedFacilities.Num(),
+						Viv->RestoredSanctuaryCreatures.Num()),
+					FLinearColor::White,
+					Canvas->ClipX - 502.0f,
+					86.0f,
+					HudFont,
+					0.82f);
+				DrawText(
+					FString::Printf(TEXT("선택 설비 ([ / ] 변경): %s (비용 %.0f E)"), FacNames[Idx], Cost),
+					FLinearColor(0.98f, 0.86f, 0.44f, 1.0f),
+					Canvas->ClipX - 502.0f,
+					118.0f,
+					HudFont,
+					0.86f);
+				DrawText(
+					TEXT("[E] 전방 설비 배치   |   [G] 발견 동물 비바리움 복원·방사   |   [B] 닫기"),
+					FLinearColor(0.80f, 0.94f, 0.86f, 0.95f),
+					Canvas->ClipX - 502.0f,
+					152.0f,
+					HudFont,
+					0.84f);
 			}
 		}
 	}

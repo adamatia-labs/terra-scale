@@ -65,27 +65,32 @@ double UTerraScaleManager::ComputeMaxClearanceScaleFactor(double DesiredScaleS, 
 	const float CurrentHalfHeightCm = static_cast<float>(TerraConstants::MacroCapsuleHalfHeightCm * CurrentScaleFactorS);
 	const FVector FeetLocationCm = Owner->GetActorLocation() - UpDir * CurrentHalfHeightCm;
 
-	const float DesiredRadiusCm = static_cast<float>(TerraConstants::MacroCapsuleRadiusCm * DesiredScaleS);
 	const float DesiredFullHeightCm = static_cast<float>(TerraConstants::MacroEyeHeightCm * DesiredScaleS);
-	const float SweepRadiusCm = FMath::Max(0.25f, DesiredRadiusCm * 0.85f);
+	// Start the upward ceiling sweep with a current-scale micro-probe sphere right above the feet so a large macro
+	// sphere never spawns ABOVE a 2.2~2.4 cm micro-dungeon bark/moss ceiling!
+	const float ProbeRadiusCm = FMath::Max(0.15f, static_cast<float>(TerraConstants::MacroCapsuleRadiusCm * CurrentScaleFactorS * 0.75));
+	const FVector SweepStart = FeetLocationCm + UpDir * (ProbeRadiusCm + 0.05f);
+	const FVector SweepEnd = FeetLocationCm + UpDir * FMath::Max(ProbeRadiusCm + 0.15f, DesiredFullHeightCm - ProbeRadiusCm);
 
-	const FVector SweepStart = FeetLocationCm + UpDir * (SweepRadiusCm + 0.05f);
-	const FVector SweepEnd = FeetLocationCm + UpDir * FMath::Max(SweepRadiusCm + 0.1f, DesiredFullHeightCm - SweepRadiusCm);
+	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(TerraEC01ExpansionSweep), true, Owner);
+	FCollisionObjectQueryParams ObjParams;
+	ObjParams.AddObjectTypesToQuery(ECC_WorldStatic);
+	ObjParams.AddObjectTypesToQuery(ECC_WorldDynamic);
 
-	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(TerraEC01ExpansionSweep), false, Owner);
 	FHitResult Hit;
-	if (World->SweepSingleByChannel(
+	if (World->SweepSingleByObjectType(
 			Hit,
 			SweepStart,
 			SweepEnd,
 			FQuat::Identity,
-			ECC_WorldStatic,
-			FCollisionShape::MakeSphere(SweepRadiusCm),
+			ObjParams,
+			FCollisionShape::MakeSphere(ProbeRadiusCm),
 			QueryParams))
 	{
+		const FVector CeilingContact = Hit.ImpactPoint.IsNearlyZero() ? (Hit.Location + UpDir * ProbeRadiusCm) : Hit.ImpactPoint;
 		const double AvailableCeilingCm = FMath::Max(
 			static_cast<double>(CurrentHalfHeightCm * 2.0f),
-			static_cast<double>((Hit.Location - FeetLocationCm).Dot(UpDir) + SweepRadiusCm - 0.05));
+			static_cast<double>((CeilingContact - FeetLocationCm).Dot(UpDir) - 0.05));
 		const double SafeClampedS = FMath::Clamp(
 			AvailableCeilingCm / static_cast<double>(TerraConstants::MacroEyeHeightCm),
 			CurrentScaleFactorS,
