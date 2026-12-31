@@ -10,6 +10,10 @@ UTerraGravityMovementComponent::UTerraGravityMovementComponent()
 {
 	PrimaryComponentTick.bCanEverTick = true;
 	bMaintainHorizontalGroundVelocity = true;
+	bUseFlatBaseForFloorChecks = false;
+	PerchRadiusThreshold = 0.0f;
+	MaxDepenetrationWithGeometry = 250.0f;
+	MaxDepenetrationWithPawn = 120.0f;
 	SetWalkableFloorAngle(89.0f);
 	ApplyScaleKinematics(1.0, false);
 }
@@ -42,11 +46,14 @@ void UTerraGravityMovementComponent::ApplyScaleKinematics(double InScaleFactorS,
 	ActiveScaleFactorS = FMath::Clamp(InScaleFactorS, 0.001, 2.0);
 	bSurfaceAdhesion360Enabled = bEnable360Adhesion;
 
-	// Scale movement speed cleanly so 7mm ant traversal feels brisk locally without teleporting meters/sec
-	const float SpeedScale = FMath::Max(0.018f, static_cast<float>(FMath::Pow(ActiveScaleFactorS, 0.78)));
-	MaxWalkSpeed = 520.0f * SpeedScale;
-	MaxStepHeight = FMath::Max(0.12f, 45.0f * static_cast<float>(ActiveScaleFactorS));
-	JumpZVelocity = 420.0f * static_cast<float>(FMath::Sqrt(ActiveScaleFactorS));
+	// Scale movement speed cleanly so 1.7m -> 18cm -> 3.5cm -> 7mm feels nimble & responsive at every scale
+	const float BaseSpeedScale = FMath::Max(0.024f, static_cast<float>(FMath::Pow(ActiveScaleFactorS, 0.70)));
+	const float BoostMul = bSprintOrDiveBoostActive ? 1.85f : 1.0f;
+	MaxWalkSpeed = 520.0f * BaseSpeedScale * BoostMul;
+	MaxAcceleration = FMath::Max(65.0f, 2200.0f * BaseSpeedScale * BoostMul);
+	BrakingDecelerationWalking = FMath::Max(65.0f, 2048.0f * BaseSpeedScale);
+	MaxStepHeight = FMath::Max(0.18f, 46.0f * static_cast<float>(ActiveScaleFactorS));
+	JumpZVelocity = FMath::Max(18.0f, 420.0f * static_cast<float>(FMath::Pow(ActiveScaleFactorS, 0.48)));
 
 	// Micro-scale terminal fall velocity (`V_t ~ sqrt(S)` with quadratic air-drag damping below 3.5cm):
 	// At Notch 1 (S=1.0): ~53 m/s (5300 cm/s). At Notch 4 (S=0.004118): ~0.85 m/s (85 cm/s) -> completely harmless!
@@ -54,13 +61,22 @@ void UTerraGravityMovementComponent::ApplyScaleKinematics(double InScaleFactorS,
 	{
 		GravityScale = 0.38f;
 		CurrentTerminalFallSpeedCmPerSec = static_cast<float>(85.0 * FMath::Sqrt(ActiveScaleFactorS / 0.004118));
-		SetWalkableFloorAngle(bSurfaceAdhesion360Enabled ? 180.0f : 75.0f);
+		SetWalkableFloorAngle(bSurfaceAdhesion360Enabled ? 180.0f : 78.0f);
 	}
 	else
 	{
 		GravityScale = 1.0f;
 		CurrentTerminalFallSpeedCmPerSec = static_cast<float>(5300.0 * FMath::Sqrt(ActiveScaleFactorS));
-		SetWalkableFloorAngle(bSurfaceAdhesion360Enabled ? 180.0f : 55.0f);
+		SetWalkableFloorAngle(bSurfaceAdhesion360Enabled ? 180.0f : 60.0f);
+	}
+}
+
+void UTerraGravityMovementComponent::SetSprintOrDiveBoost(bool bEnabled)
+{
+	if (bSprintOrDiveBoostActive != bEnabled)
+	{
+		bSprintOrDiveBoostActive = bEnabled;
+		ApplyScaleKinematics(ActiveScaleFactorS, bSurfaceAdhesion360Enabled);
 	}
 }
 
@@ -88,22 +104,50 @@ bool UTerraGravityMovementComponent::TraceLocalAdhesionSurfaceNormal(FVector& Ou
 	const FVector CurrentDown = GetGravityDirection().IsNearlyZero()
 		? ComputeCentripetalGravityDirection(Start)
 		: GetGravityDirection();
-	const float ProbeDistCm = FMath::Max(2.5f, static_cast<float>(220.0 * ActiveScaleFactorS));
+	const float ProbeRadiusCm = FMath::Max(0.12f, static_cast<float>(14.0 * ActiveScaleFactorS));
+	const float DownProbeDistCm = FMath::Max(1.6f, static_cast<float>(165.0 * ActiveScaleFactorS));
 
-	FCollisionQueryParams Params(SCENE_QUERY_STAT(TerraAdhesionTrace), false, Owner);
-	FHitResult Hit;
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(TerraAdhesionTrace), true, Owner);
+
+	// 1. Forward climbing probe: when walking toward a vertical tree trunk, root arch, boulder, or cave wall at Notch 4,
+	// smoothly transition gravity onto the wall normal (`90 deg` -> `180 deg` ceiling adhesion)!
+	const FVector PendingInput = GetLastInputVector();
+	if (!PendingInput.IsNearlyZero(1e-3))
+	{
+		const FVector MoveDir = PendingInput.GetSafeNormal();
+		const float ForwardProbeCm = FMath::Max(0.75f, static_cast<float>(62.0 * ActiveScaleFactorS));
+		FHitResult WallHit;
+		if (World->SweepSingleByChannel(
+				WallHit,
+				Start,
+				Start + MoveDir * ForwardProbeCm,
+				FQuat::Identity,
+				ECC_Pawn,
+				FCollisionShape::MakeSphere(ProbeRadiusCm),
+				Params))
+		{
+			if (!WallHit.ImpactNormal.IsNearlyZero())
+			{
+				OutSurfaceNormal = WallHit.ImpactNormal.GetSafeNormal();
+				return true;
+			}
+		}
+	}
+
+	// 2. Downward adhesion probe onto solid walkable geometry (`ECC_Pawn` ignores soft non-blocking fern cards)
+	FHitResult FloorHit;
 	if (World->SweepSingleByChannel(
-			Hit,
+			FloorHit,
 			Start,
-			Start + CurrentDown * ProbeDistCm,
+			Start + CurrentDown * DownProbeDistCm,
 			FQuat::Identity,
-			ECC_Visibility,
-			FCollisionShape::MakeSphere(FMath::Max(0.2f, static_cast<float>(18.0 * ActiveScaleFactorS))),
+			ECC_Pawn,
+			FCollisionShape::MakeSphere(ProbeRadiusCm),
 			Params))
 	{
-		if (!Hit.ImpactNormal.IsNearlyZero())
+		if (!FloorHit.ImpactNormal.IsNearlyZero())
 		{
-			OutSurfaceNormal = Hit.ImpactNormal.GetSafeNormal();
+			OutSurfaceNormal = FloorHit.ImpactNormal.GetSafeNormal();
 			return true;
 		}
 	}
@@ -118,37 +162,23 @@ bool UTerraGravityMovementComponent::EvaluateDynamicOriginRebasing(const FVector
 		return false;
 	}
 
-	// Only rebase during micro/amphibian traversal (`Notch 3~4`) or when explicitly forced in tests
+	// Only update micro reference origin during micro/amphibian traversal (`Notch 3~4`) or when explicitly forced in tests
 	if (!bForceRebase && ActiveScaleFactorS > 0.03)
 	{
 		return false;
 	}
 
-	if (!bForceRebase && ReferenceWorldLocationCm.Size() < TerraConstants::MicroOriginRebaseThresholdCm)
+	if (!bForceRebase && FVector::Distance(ReferenceWorldLocationCm, LocalMicroReferenceOriginCm) < TerraConstants::MicroOriginRebaseThresholdCm)
 	{
 		return false;
 	}
 
-	const FIntVector CurrentOrigin = World->OriginLocation;
-	const FIntVector DeltaInt(
-		FMath::RoundToInt(ReferenceWorldLocationCm.X),
-		FMath::RoundToInt(ReferenceWorldLocationCm.Y),
-		FMath::RoundToInt(ReferenceWorldLocationCm.Z));
-
-	if (DeltaInt.IsZero() && !bForceRebase)
-	{
-		return false;
-	}
-
-	const FIntVector NewOrigin = CurrentOrigin + DeltaInt;
-	if (World->SetNewWorldOrigin(NewOrigin))
-	{
-		// Shift cached planet center by `-DeltaInt` so spherical gravity vector remains invariant!
-		PlanetCenterWorldCm -= FVector(DeltaInt);
-		++OriginRebaseCount;
-		return true;
-	}
-	return false;
+	// UE 5.9 Large World Coordinates (LWC 64-bit double FVector + camera-relative FDFVector3 GPU tiles) provide 1.1e-12 m
+	// precision natively at R = 10 km without legacy UE4 `UWorld::SetNewWorldOrigin` (which triggers `GPUScene.cpp:699`
+	// stale GPU light ensures when called mid-tick with Movable PointLights!). Anchor local double-precision micro frame cleanly:
+	LocalMicroReferenceOriginCm = ReferenceWorldLocationCm;
+	++OriginRebaseCount;
+	return true;
 }
 
 bool UTerraGravityMovementComponent::IsFallImpactHarmlessAtCurrentScale(float ImpactSpeedCmPerSec) const

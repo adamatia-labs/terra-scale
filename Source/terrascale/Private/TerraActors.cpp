@@ -178,7 +178,7 @@ void ATerraSpecimenActor::Tick(float DeltaSeconds)
 		MeasuredFootSlipRatio = 0.0f; // Locked stance target zero-slip invariant
 	}
 
-	// Non-combat territorial defense check against nearby explorer
+	// Non-combat territorial defense check against nearby explorer (scaled naturally by relative creature size!)
 	if (HostilityClass == ETerraHostilityClass::TERRITORIAL_DEFENSIVE
 		|| HostilityClass == ETerraHostilityClass::ACTIVE_HAZARD)
 	{
@@ -189,15 +189,24 @@ void ATerraSpecimenActor::Tick(float DeltaSeconds)
 				if (APawn* PlayerPawn = PC->GetPawn())
 				{
 					const float DistCm = static_cast<float>(FVector::Distance(PlayerPawn->GetActorLocation(), GetActorLocation()));
-					if (UTerraSurvivalComponent* Surv = PlayerPawn->FindComponentByClass<UTerraSurvivalComponent>())
+					const float BodyExtentCm = FMath::Max(0.5f, static_cast<float>(SpecimenMeshComponent->Bounds.BoxExtent.GetMax() * 2.0));
+					double PlayerHeightCm = 170.0;
+					if (const UTerraScaleManager* SMgr = PlayerPawn->FindComponentByClass<UTerraScaleManager>())
 					{
-						const bool bInZone = (DistCm <= TerritorialAggroRadiusCm);
-						Surv->SetTerritorialEngagementState(bInZone);
-						if (bInZone && DistCm <= TerritorialAggroRadiusCm * 0.45f && AttackCooldownSec <= 0.0f)
+						PlayerHeightCm = TerraConstants::MacroEyeHeightCm * SMgr->CurrentScaleFactorS;
+					}
+					const bool bCreatureThreatensCurrentScale = (BodyExtentCm >= PlayerHeightCm * 0.12);
+					if (bCreatureThreatensCurrentScale && DistCm <= TerritorialAggroRadiusCm)
+					{
+						if (UTerraSurvivalComponent* Surv = PlayerPawn->FindComponentByClass<UTerraSurvivalComponent>())
 						{
-							AttackCooldownSec = 2.5f;
-							const FVector KnockDir = (PlayerPawn->GetActorLocation() - GetActorLocation()).GetSafeNormal();
-							Surv->ApplyCreatureHazardHit(TerritorialStrikeDamageHP, KnockDir, 280.0f);
+							Surv->SetTerritorialEngagementState(true);
+							if (DistCm <= TerritorialAggroRadiusCm * 0.45f && AttackCooldownSec <= 0.0f)
+							{
+								AttackCooldownSec = 2.5f;
+								const FVector KnockDir = (PlayerPawn->GetActorLocation() - GetActorLocation()).GetSafeNormal();
+								Surv->ApplyCreatureHazardHit(TerritorialStrikeDamageHP, KnockDir, FMath::Max(28.0f, static_cast<float>(PlayerHeightCm * 3.5)));
+							}
 						}
 					}
 				}
@@ -380,10 +389,15 @@ ATerraExplorerCharacter::ATerraExplorerCharacter(const FObjectInitializer& Objec
 {
 	PrimaryActorTick.bCanEverTick = true;
 
+	// Decouple flat world-Z Controller Euler rotation so spherical gravity & Notch-4 360-deg wall/ceiling adhesion never fight mouse look!
+	bUseControllerRotationPitch = false;
+	bUseControllerRotationYaw = false;
+	bUseControllerRotationRoll = false;
+
 	MacroProbeCineCamera = CreateDefaultSubobject<UCineCameraComponent>(TEXT("MacroProbeCineCamera"));
 	MacroProbeCineCamera->SetupAttachment(GetCapsuleComponent());
-	MacroProbeCineCamera->SetRelativeLocation(FVector(0.0f, 0.0f, 75.0f));
-	MacroProbeCineCamera->bUsePawnControlRotation = true;
+	MacroProbeCineCamera->SetRelativeLocation(FVector(0.0f, 0.0f, TerraConstants::MacroCapsuleHalfHeightCm * 0.88f));
+	MacroProbeCineCamera->bUsePawnControlRotation = false;
 
 	ScaleManager = CreateDefaultSubobject<UTerraScaleManager>(TEXT("ScaleManager"));
 	SurvivalComponent = CreateDefaultSubobject<UTerraSurvivalComponent>(TEXT("SurvivalComponent"));
@@ -392,7 +406,16 @@ ATerraExplorerCharacter::ATerraExplorerCharacter(const FObjectInitializer& Objec
 void ATerraExplorerCharacter::BeginPlay()
 {
 	Super::BeginPlay();
-	ScaleManager->UpdateCineCameraOptics(MacroProbeCineCamera, 1.0f, 150.0f);
+	if (SurvivalComponent)
+	{
+		SurvivalComponent->SanctuaryRecallAnchorWorldCm = GetActorLocation();
+	}
+	if (UTerraGravityMovementComponent* GravMove = Cast<UTerraGravityMovementComponent>(GetCharacterMovement()))
+	{
+		GravMove->SetGravityDirection(GravMove->ComputeCentripetalGravityDirection(GetActorLocation()));
+		GravMove->AlignOwnerUpQuaternion(0.0f, 0.0f);
+	}
+	ScaleManager->UpdateCineCameraOptics(MacroProbeCineCamera, 1.0f, 150.0f, false);
 }
 
 void ATerraExplorerCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)
@@ -405,8 +428,8 @@ void ATerraExplorerCharacter::SetupPlayerInputComponent(UInputComponent* PlayerI
 
 	PlayerInputComponent->BindAxis(TEXT("MoveForward"), this, &ATerraExplorerCharacter::MoveForward);
 	PlayerInputComponent->BindAxis(TEXT("MoveRight"), this, &ATerraExplorerCharacter::MoveRight);
-	PlayerInputComponent->BindAxis(TEXT("LookYaw"), this, &APawn::AddControllerYawInput);
-	PlayerInputComponent->BindAxis(TEXT("LookPitch"), this, &APawn::AddControllerPitchInput);
+	PlayerInputComponent->BindAxis(TEXT("LookYaw"), this, &ATerraExplorerCharacter::LookYaw);
+	PlayerInputComponent->BindAxis(TEXT("LookPitch"), this, &ATerraExplorerCharacter::LookPitch);
 
 	PlayerInputComponent->BindKey(EKeys::LeftAlt, IE_Pressed, this, &ATerraExplorerCharacter::OnAltPressed);
 	PlayerInputComponent->BindKey(EKeys::LeftAlt, IE_Released, this, &ATerraExplorerCharacter::OnAltReleased);
@@ -414,6 +437,8 @@ void ATerraExplorerCharacter::SetupPlayerInputComponent(UInputComponent* PlayerI
 	PlayerInputComponent->BindKey(EKeys::RightAlt, IE_Released, this, &ATerraExplorerCharacter::OnAltReleased);
 	PlayerInputComponent->BindKey(EKeys::LeftShift, IE_Pressed, this, &ATerraExplorerCharacter::OnShiftPressed);
 	PlayerInputComponent->BindKey(EKeys::LeftShift, IE_Released, this, &ATerraExplorerCharacter::OnShiftReleased);
+	PlayerInputComponent->BindKey(EKeys::RightShift, IE_Pressed, this, &ATerraExplorerCharacter::OnShiftPressed);
+	PlayerInputComponent->BindKey(EKeys::RightShift, IE_Released, this, &ATerraExplorerCharacter::OnShiftReleased);
 	PlayerInputComponent->BindAxisKey(EKeys::MouseWheelAxis, this, &ATerraExplorerCharacter::OnMouseWheel);
 
 	PlayerInputComponent->BindKey(EKeys::RightMouseButton, IE_Pressed, this, &ATerraExplorerCharacter::OnRightMousePressed);
@@ -422,13 +447,17 @@ void ATerraExplorerCharacter::SetupPlayerInputComponent(UInputComponent* PlayerI
 	PlayerInputComponent->BindKey(EKeys::LeftMouseButton, IE_Pressed, this, &ATerraExplorerCharacter::OnLeftMousePressed);
 	PlayerInputComponent->BindKey(EKeys::LeftMouseButton, IE_Released, this, &ATerraExplorerCharacter::OnLeftMouseReleased);
 
-	// Direct scale notch shortcuts (X/Z + 1/2/3/4 for MacBook trackpad ergonomics)
+	// Direct scale notch shortcuts (X/Z + Top-Row 1/2/3/4 + Numpad 1/2/3/4)
 	PlayerInputComponent->BindKey(EKeys::X, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyMacroNotch1);
 	PlayerInputComponent->BindKey(EKeys::Z, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyMicroNotch4);
 	PlayerInputComponent->BindKey(EKeys::One, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyMacroNotch1);
 	PlayerInputComponent->BindKey(EKeys::Two, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyNotch2);
 	PlayerInputComponent->BindKey(EKeys::Three, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyNotch3);
 	PlayerInputComponent->BindKey(EKeys::Four, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyMicroNotch4);
+	PlayerInputComponent->BindKey(EKeys::NumPadOne, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyMacroNotch1);
+	PlayerInputComponent->BindKey(EKeys::NumPadTwo, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyNotch2);
+	PlayerInputComponent->BindKey(EKeys::NumPadThree, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyNotch3);
+	PlayerInputComponent->BindKey(EKeys::NumPadFour, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyMicroNotch4);
 
 	// MacBook trackpad-friendly Optical Viewfinder (V toggle, [ / ] zoom, R rack focus)
 	PlayerInputComponent->BindKey(EKeys::V, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyToggleViewfinderV);
@@ -442,6 +471,7 @@ void ATerraExplorerCharacter::SetupPlayerInputComponent(UInputComponent* PlayerI
 	PlayerInputComponent->BindKey(EKeys::Tab, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyToggleTabOverlay);
 	PlayerInputComponent->BindKey(EKeys::B, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyToggleVivariumB);
 	PlayerInputComponent->BindKey(EKeys::F9, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyToggleQualityF9);
+	PlayerInputComponent->BindKey(EKeys::H, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyToggleHelpH);
 	PlayerInputComponent->BindKey(EKeys::SpaceBar, IE_Pressed, this, &ACharacter::Jump);
 }
 
@@ -449,7 +479,14 @@ void ATerraExplorerCharacter::MoveForward(float Value)
 {
 	if (!FMath::IsNearlyZero(Value))
 	{
-		AddMovementInput(MacroProbeCineCamera->GetForwardVector(), Value);
+		// Project camera forward onto the character's local surface tangent plane so looking down at 7mm never slows forward walking!
+		const FVector Up = GetActorUpVector();
+		FVector PlanarFwd = MacroProbeCineCamera->GetForwardVector() - Up * MacroProbeCineCamera->GetForwardVector().Dot(Up);
+		if (PlanarFwd.IsNearlyZero())
+		{
+			PlanarFwd = GetActorForwardVector();
+		}
+		AddMovementInput(PlanarFwd.GetSafeNormal(), Value);
 	}
 }
 
@@ -457,7 +494,69 @@ void ATerraExplorerCharacter::MoveRight(float Value)
 {
 	if (!FMath::IsNearlyZero(Value))
 	{
-		AddMovementInput(MacroProbeCineCamera->GetRightVector(), Value);
+		AddMovementInput(GetActorRightVector(), Value);
+	}
+}
+
+void ATerraExplorerCharacter::LookYaw(float Value)
+{
+	if (!FMath::IsNearlyZero(Value))
+	{
+		float ZoomDamp = 1.0f;
+		if (UWorld* W = GetWorld())
+		{
+			if (const UTerraSpecimenFocusSubsystem* FocusSub = W->GetSubsystem<UTerraSpecimenFocusSubsystem>())
+			{
+				if (FocusSub->bViewfinderActiveRMB)
+				{
+					ZoomDamp = 1.0f / FMath::Max(1.0f, FocusSub->OpticalZoomMultiplier);
+				}
+			}
+		}
+		// Rotate around the character's own gravity-aligned local +Z axis (gimbal-lock free on spheres, walls & ceilings!)
+		AddActorLocalRotation(FQuat(FVector::UpVector, FMath::DegreesToRadians(Value * 2.2f * ZoomDamp)));
+	}
+}
+
+void ATerraExplorerCharacter::LookPitch(float Value)
+{
+	if (!FMath::IsNearlyZero(Value))
+	{
+		float ZoomDamp = 1.0f;
+		if (UWorld* W = GetWorld())
+		{
+			if (const UTerraSpecimenFocusSubsystem* FocusSub = W->GetSubsystem<UTerraSpecimenFocusSubsystem>())
+			{
+				if (FocusSub->bViewfinderActiveRMB)
+				{
+					ZoomDamp = 1.0f / FMath::Max(1.0f, FocusSub->OpticalZoomMultiplier);
+				}
+			}
+		}
+		// Note: DefaultInput.ini LookPitch Scale=-1.0 for MouseY, so subtract Value to pitch up when moving mouse forward!
+		LocalViewPitchDeg = FMath::Clamp(LocalViewPitchDeg - Value * 2.2f * ZoomDamp, -85.0f, 85.0f);
+		if (MacroProbeCineCamera)
+		{
+			MacroProbeCineCamera->SetRelativeRotation(FRotator(LocalViewPitchDeg, 0.0f, 0.0f));
+		}
+	}
+}
+
+void ATerraExplorerCharacter::OnShiftPressed()
+{
+	bShiftDiveHeld = true;
+	if (UTerraGravityMovementComponent* GravMove = Cast<UTerraGravityMovementComponent>(GetCharacterMovement()))
+	{
+		GravMove->SetSprintOrDiveBoost(true);
+	}
+}
+
+void ATerraExplorerCharacter::OnShiftReleased()
+{
+	bShiftDiveHeld = false;
+	if (UTerraGravityMovementComponent* GravMove = Cast<UTerraGravityMovementComponent>(GetCharacterMovement()))
+	{
+		GravMove->SetSprintOrDiveBoost(false);
 	}
 }
 
@@ -738,6 +837,12 @@ void ATerraExplorerCharacter::OnKeyToggleQualityF9()
 
 void ATerraExplorerCharacter::Tick(float DeltaSeconds)
 {
+	if (SurvivalComponent)
+	{
+		// Reset passive territorial flag before creatures tick; any active nearby threat re-asserts it cleanly!
+		SurvivalComponent->SetTerritorialEngagementState(false);
+	}
+
 	Super::Tick(DeltaSeconds);
 
 	UWorld* W = GetWorld();
@@ -751,6 +856,56 @@ void ATerraExplorerCharacter::Tick(float DeltaSeconds)
 	if (SettlementToastRemainingSec > 0.0f)
 	{
 		SettlementToastRemainingSec = FMath::Max(0.0f, SettlementToastRemainingSec - DeltaSeconds);
+	}
+	if (InsideWaterDropletRemainingSec > 0.0f)
+	{
+		InsideWaterDropletRemainingSec = FMath::Max(0.0f, InsideWaterDropletRemainingSec - DeltaSeconds);
+	}
+	if (DropletContactCooldownSec > 0.0f)
+	{
+		DropletContactCooldownSec = FMath::Max(0.0f, DropletContactCooldownSec - DeltaSeconds);
+	}
+
+	// Live Notch-4 physical contact with 5~8 mm Water Droplets (Weber bounce e=0.65 vs Shift dive IOR 1.333 interior!)
+	if (ScaleManager && ScaleManager->CurrentScaleFactorS <= 0.025 && DropletContactCooldownSec <= 0.0f)
+	{
+		for (TActorIterator<ATerraWaterDropletActor> DropIt(W); DropIt; ++DropIt)
+		{
+			ATerraWaterDropletActor* Drop = *DropIt;
+			if (!Drop)
+			{
+				continue;
+			}
+			const float DropRadiusCm = FMath::Max(0.25f, Drop->DropletDiameterMm * 0.05f);
+			const float ContactThreshCm = DropRadiusCm + 0.42f;
+			const FVector ToPlayer = GetActorLocation() - Drop->GetActorLocation();
+			const float DistCm = static_cast<float>(ToPlayer.Size());
+			if (DistCm <= ContactThreshCm)
+			{
+				DropletContactCooldownSec = 0.55f;
+				const FVector SurfNormal = (DistCm > 1e-4f) ? (ToPlayer / DistCm) : GetActorUpVector();
+				const FVector InVel = GetVelocity().SizeSquared() > 1.0 ? GetVelocity() : (-SurfNormal * 18.0f);
+				const FTerraWaterContactResult Contact = ScaleManager->EvaluateWaterDropletContact(
+					InVel,
+					SurfNormal,
+					Drop->DropletDiameterMm,
+					bShiftDiveHeld);
+				if (Contact.Outcome == ETerraWaterContactOutcome::PierceIntoRefractiveInterior)
+				{
+					InsideWaterDropletRemainingSec = 2.6f;
+					LastSettlementToast = FString::Printf(TEXT("[물방울 내부 굴절 진입!] We = %.0f >= 50  |  순수 물 IOR %.3f"), Contact.WeberNumber, Contact.ActiveMediumIOR);
+					SettlementToastRemainingSec = 2.8f;
+				}
+				else
+				{
+					const FVector BounceVel = SurfNormal * FMath::Max(22.0f, static_cast<float>(Contact.PostContactVelocityCmPerSec.Size()));
+					LaunchCharacter(BounceVel, true, true);
+					LastSettlementToast = FString::Printf(TEXT("[표면장력 탄성 반발!] We = %.1f < 10 (e = 0.65) — [Shift] 가속 다이빙으로 진입"), Contact.WeberNumber);
+					SettlementToastRemainingSec = 2.8f;
+				}
+				break;
+			}
+		}
 	}
 
 	// Update zone flags (Karst Cave & Vivarium Sanctuary)
@@ -799,11 +954,19 @@ void ATerraExplorerCharacter::Tick(float DeltaSeconds)
 			MacroProbeCineCamera->GetForwardVector(),
 			ScaleManager->CurrentNotch);
 
+		const float AutoFocusDist = !LockedId.IsNone()
+			? FocusSub->LockedSpecimenDistanceCm
+			: FocusSub->CenterSightlineHitDistanceCm;
 		const float FocusDist = FocusSub->bManualRackFocusEnabled
 			? FocusSub->ManualFocusPlaneDistanceCm
-			: FMath::Max(1.0f, FocusSub->LockedSpecimenDistanceCm);
+			: FMath::Max(0.35f, AutoFocusDist);
 
-		ScaleManager->UpdateCineCameraOptics(MacroProbeCineCamera, FocusSub->OpticalZoomMultiplier, FocusDist);
+		// Engage physical DoF & optical zoom ONLY when RMB / V Viewfinder is active; keep 100% tack-sharp 4K vision while exploring!
+		ScaleManager->UpdateCineCameraOptics(
+			MacroProbeCineCamera,
+			FocusSub->OpticalZoomMultiplier,
+			FocusDist,
+			FocusSub->bViewfinderActiveRMB);
 
 		if (bFocusedScanChargingLMB && FocusSub->bViewfinderActiveRMB && !LockedId.IsNone())
 		{
@@ -879,13 +1042,79 @@ void ATerraDiegeticHUD::DrawHUD()
 	const float CX = Canvas->ClipX * 0.5f;
 	const float CY = Canvas->ClipY * 0.5f;
 
-	// 1. Diegetic Visor Silica Micro-Crack Vignette ONLY when damaged (`Zero-HUD` when healthy!)
+	// 1. Diegetic Visor Silica Micro-Crack Vignette when damaged + Aqua Refraction Tint inside 6mm Water Droplet
+	if (Explorer->InsideWaterDropletRemainingSec > 0.01f)
+	{
+		const float AquaAlpha = FMath::Min(0.24f, Explorer->InsideWaterDropletRemainingSec * 0.14f);
+		DrawRect(FLinearColor(0.06f, 0.72f, 0.88f, AquaAlpha), 0.0f, 0.0f, Canvas->ClipX, Canvas->ClipY);
+	}
 	if (Explorer->SurvivalComponent && Explorer->SurvivalComponent->DiegeticVisorCrackIntensity > 0.01f)
 	{
 		const float Alpha = Explorer->SurvivalComponent->DiegeticVisorCrackIntensity * 0.35f;
 		const FLinearColor WarnTint(0.88f, 0.16f, 0.18f, Alpha);
 		DrawRect(WarnTint, 0.0f, 0.0f, Canvas->ClipX, 12.0f);
 		DrawRect(WarnTint, 0.0f, Canvas->ClipY - 12.0f, Canvas->ClipX, 12.0f);
+	}
+
+	// 1a. Compact Playable Top-Left Documentary Status Pill (Live Scale Eye-Height, Notch 1..4, Bio-Energy, Codex, HP)
+	if (Explorer->ScaleManager && Explorer->ActiveKnowledgeOverlayTab == 0)
+	{
+		const int32 NotchNum = FTerraScaleMath::NotchToManifestNumber(Explorer->ScaleManager->CurrentNotch);
+		const double LiveEyeM = Explorer->ScaleManager->GetCurrentEyeHeightMeters();
+		FString LiveHeightText;
+		if (LiveEyeM >= 0.50)
+		{
+			LiveHeightText = FString::Printf(TEXT("%.2f m (인간 거시)"), LiveEyeM);
+		}
+		else if (LiveEyeM >= 0.02)
+		{
+			LiveHeightText = FString::Printf(TEXT("%.1f cm (%s)"), LiveEyeM * 100.0, NotchNum == 2 ? TEXT("나비·수련") : TEXT("청개구리·광물"));
+		}
+		else
+		{
+			LiveHeightText = FString::Printf(TEXT("%.1f mm (곤충·이슬 360° 접착)"), LiveEyeM * 1000.0);
+		}
+
+		float CurEnergy = 0.0f;
+		int32 DiscCount = 0;
+		int32 TotalSpecs = 23;
+		if (UGameInstance* GI = GetGameInstance())
+		{
+			if (const UTerraTechTreeSubsystem* Tech = GI->GetSubsystem<UTerraTechTreeSubsystem>())
+			{
+				CurEnergy = Tech->CurrentBioEnergy;
+				DiscCount = Tech->GetDiscoveredSpecimenCount();
+			}
+			if (const USpecimenRegistrySubsystem* Reg = GI->GetSubsystem<USpecimenRegistrySubsystem>())
+			{
+				TotalSpecs = FMath::Max(15, Reg->GetTotalSpecimenCount());
+			}
+		}
+		const float CurHP = Explorer->SurvivalComponent ? Explorer->SurvivalComponent->SuitIntegrityHP : 100.0f;
+
+		DrawRect(FLinearColor(0.02f, 0.04f, 0.05f, 0.66f), 18.0f, 16.0f, 515.0f, 30.0f);
+		const FString StatusPill = FString::Printf(
+			TEXT("[NOTCH %d] %s   |   에너지 %.0f E   |   도감 %d/%d   |   HP %.0f"),
+			NotchNum,
+			*LiveHeightText,
+			CurEnergy,
+			DiscCount,
+			TotalSpecs,
+			CurHP);
+		DrawText(StatusPill, FLinearColor(0.88f, 0.96f, 0.92f, 0.92f), 28.0f, 22.0f, HudFont, 0.84f);
+	}
+
+	// 1aa. Toggleable (`H` key) 1-Line Bottom Controls Bar so every mechanic is immediately discoverable in live play
+	if (Explorer->bShowControlsHelpBar)
+	{
+		DrawRect(FLinearColor(0.02f, 0.03f, 0.04f, 0.64f), CX - 420.0f, Canvas->ClipY - 36.0f, 840.0f, 24.0f);
+		DrawText(
+			TEXT("[1·2·3·4 / Alt+휠] 스케일(1.7m~7mm)  |  [우클릭/V + 좌클릭 1.2초] 광학 스캔  |  [Shift] 가속·물방울 다이빙  |  [M] 지구본  |  [Tab] 테크·도감  |  [B] 비바리움  |  [H] 도움말 숨김"),
+			FLinearColor(0.84f, 0.90f, 0.88f, 0.88f),
+			CX - 408.0f,
+			Canvas->ClipY - 32.0f,
+			HudFont,
+			0.74f);
 	}
 
 	// 1b. Brief EC-01 Physical Ceiling / Combat Expansion Block warning if triggered
@@ -913,8 +1142,8 @@ void ATerraDiegeticHUD::DrawHUD()
 		else
 		{
 			const int32 NotchNum = FTerraScaleMath::NotchToManifestNumber(Explorer->ScaleManager->CurrentNotch);
-			const double EyeMeters = FTerraScaleMath::GetNotchEyeHeightMeters(Explorer->ScaleManager->CurrentNotch);
-			ScaleLabel = (EyeMeters >= 0.1)
+			const double EyeMeters = Explorer->ScaleManager->GetCurrentEyeHeightMeters();
+			ScaleLabel = (EyeMeters >= 0.05)
 				? FString::Printf(TEXT("NOTCH %d  |  눈높이 %.2f m"), NotchNum, EyeMeters)
 				: FString::Printf(TEXT("NOTCH %d  |  눈높이 %.1f mm %s"), NotchNum, EyeMeters * 1000.0, NotchNum == 4 ? TEXT("(360° 표면 접착)") : TEXT(""));
 		}

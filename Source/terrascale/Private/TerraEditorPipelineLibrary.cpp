@@ -2341,7 +2341,12 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 		}
 	};
 
-	auto SpawnHismCluster = [](UWorld* World, const FString& Label, UStaticMesh* Mesh, const TArray<FTransform>& Transforms) -> AActor*
+	auto SpawnHismCluster = [](
+		UWorld* World,
+		const FString& Label,
+		UStaticMesh* Mesh,
+		const TArray<FTransform>& Transforms,
+		bool bBlocksPawnMovement = true) -> AActor*
 	{
 		if (!World || !Mesh || Transforms.Num() == 0)
 		{
@@ -2354,8 +2359,21 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 		auto* Hism = NewObject<UHierarchicalInstancedStaticMeshComponent>(Host, *FString::Printf(TEXT("HISM_%s"), *Mesh->GetName()));
 		Hism->SetStaticMesh(Mesh);
 		Hism->SetMobility(EComponentMobility::Static);
-		Hism->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
-		Hism->SetCollisionResponseToAllChannels(ECR_Block);
+		Hism->SetCanEverAffectNavigation(false); // Prevent Recast NavMesh exporting 600K+ raw photogrammetry leaf triangles!
+		if (bBlocksPawnMovement)
+		{
+			Hism->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+			Hism->SetCollisionResponseToAllChannels(ECR_Block);
+		}
+		else
+		{
+			// Soft herbaceous foliage (ferns, moss blades, shrubs, waterlilies): scannable via Viewfinder (ECC_Visibility)
+			// without snagging player walking or falsely triggering EC-01 overhead ceiling blocks in open meadows!
+			Hism->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+			Hism->SetCollisionResponseToAllChannels(ECR_Ignore);
+			Hism->SetCollisionResponseToChannel(ECC_Visibility, ECR_Block);
+			Hism->SetCollisionResponseToChannel(ECC_Camera, ECR_Block);
+		}
 		Host->SetRootComponent(Hism);
 		Hism->RegisterComponent();
 		for (const FTransform& T : Transforms)
@@ -2662,11 +2680,11 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 		{
 			for (int32 c = 0; c < 10; ++c)
 			{
-				const double CX = Side * Rng.FRandRange(920.0f, 1480.0f);
+				const double CX = Side * Rng.FRandRange(1020.0f, 1520.0f);
 				const double CY = -620.0 + c * 155.0 + Rng.FRandRange(-35.0f, 35.0f);
-				const FVector CP = SurfacePos(CX, CY, -28.0);
+				const FVector CP = SurfacePos(CX, CY, -34.0);
 				KarstCliffTfs.Add(FTransform(
-					AlignRotatorToSphereUp(CP, (Side < 0 ? 85.0f : -85.0f) + Rng.FRandRange(-20.0f, 20.0f)),
+					AlignRotatorToSphereUp(CP, (Side < 0 ? 90.0f : -90.0f) + Rng.FRandRange(-14.0f, 14.0f)),
 					CP,
 					FVector(Rng.FRandRange(0.90f, 1.35f))));
 			}
@@ -2737,24 +2755,34 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 		SpawnDynamicSpecimen(World, TEXT("CR_02"), SurfacePos(94.9, 124.8, 0.02), -125.0f, true, TEXT("WS01_BM01_Eureka_HoneydewSymbiont_CR02"));
 		SpawnDynamicSpecimen(World, TEXT("CR_14"), SurfacePos(96.1, 125.3, 0.02), -145.0f, false, TEXT("WS01_BM01_Territorial_Beetle_CR14"));
 
-		// Forest Moss Dew Droplet (6.0 mm) glistening right beside the Carpenter Ant inside the Micro-Dungeon!
+		// Forest Moss Dew Droplets (6.0 mm): 1 inside the Micro-Dungeon + 2 glistening right along the Spawn Trail so
+		// players shrinking to Notch 4 (`4` key) right after spawn can immediately test Weber bounce (e=0.65) & Shift diving!
 		if (EngineSphereForWaterMeniscus)
 		{
-			ATerraWaterDropletActor* MossDew = World->SpawnActor<ATerraWaterDropletActor>(
-				ATerraWaterDropletActor::StaticClass(),
-				SurfacePos(94.4, 123.7, 0.30),
-				AlignRotatorToSphereUp(MDFloor, 0.0f),
-				SP);
-			if (MossDew)
+			const TArray<TPair<FVector2D, FString>> ForestDewSpots = {
+				{FVector2D(94.4, 123.7), TEXT("WS01_BM01_MossDewDroplet_6mm")},
+				{FVector2D(6.0, -145.0), TEXT("WS01_BM01_SpawnTrailDewDroplet_6mm_0")},
+				{FVector2D(-8.0, -85.0), TEXT("WS01_BM01_SpawnTrailDewDroplet_6mm_1")}
+			};
+			for (const auto& DewSpot : ForestDewSpots)
 			{
-				MossDew->SetActorLabel(TEXT("WS01_BM01_MossDewDroplet_6mm"));
-				MossDew->DropletDiameterMm = 6.0f;
-				MossDew->FallDistanceCm = 0.02f;
-				MossDew->DropletMeshComponent->SetStaticMesh(EngineSphereForWaterMeniscus);
-				MossDew->DropletMeshComponent->SetRelativeScale3D(FVector(0.006));
-				if (WaterDropletMat)
+				const FVector DewBase = SurfacePos(DewSpot.Key.X, DewSpot.Key.Y, 0.30);
+				ATerraWaterDropletActor* MossDew = World->SpawnActor<ATerraWaterDropletActor>(
+					ATerraWaterDropletActor::StaticClass(),
+					DewBase,
+					AlignRotatorToSphereUp(DewBase, 0.0f),
+					SP);
+				if (MossDew)
 				{
-					MossDew->DropletMeshComponent->SetMaterial(0, WaterDropletMat);
+					MossDew->SetActorLabel(DewSpot.Value);
+					MossDew->DropletDiameterMm = 6.0f;
+					MossDew->FallDistanceCm = 0.02f;
+					MossDew->DropletMeshComponent->SetStaticMesh(EngineSphereForWaterMeniscus);
+					MossDew->DropletMeshComponent->SetRelativeScale3D(FVector(0.006));
+					if (WaterDropletMat)
+					{
+						MossDew->DropletMeshComponent->SetMaterial(0, WaterDropletMat);
+					}
 				}
 			}
 		}
@@ -2952,53 +2980,53 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 
 		if (CanopyTreeMesh)
 		{
-			SpawnHismCluster(World, TEXT("WS01_BM01_CanopyBroadleafOaks_TR01_HISM"), CanopyTreeMesh, CanopyTreeTfs);
+			SpawnHismCluster(World, TEXT("WS01_BM01_CanopyBroadleafOaks_TR01_HISM"), CanopyTreeMesh, CanopyTreeTfs, true);
 		}
 		if (PineTreeMesh)
 		{
-			SpawnHismCluster(World, TEXT("WS01_BM01_ForestRedPines_TR02_HISM"), PineTreeMesh, PineTfs);
+			SpawnHismCluster(World, TEXT("WS01_BM01_ForestRedPines_TR02_HISM"), PineTreeMesh, PineTfs, false);
 		}
 		if (RootArchMesh)
 		{
-			SpawnHismCluster(World, TEXT("WS01_BM01_GnarledRootArches_TR03_HISM"), RootArchMesh, RootArchTfs);
+			SpawnHismCluster(World, TEXT("WS01_BM01_GnarledRootArches_TR03_HISM"), RootArchMesh, RootArchTfs, true);
 		}
 		if (FallenLogMesh)
 		{
-			SpawnHismCluster(World, TEXT("WS01_BM01_FallenMossLogs_TR04_HISM"), FallenLogMesh, FallenLogTfs);
+			SpawnHismCluster(World, TEXT("WS01_BM01_FallenMossLogs_TR04_HISM"), FallenLogMesh, FallenLogTfs, true);
 		}
 		if (ShrubMesh)
 		{
-			SpawnHismCluster(World, TEXT("WS01_BM01_WoodlandShrubs_FL06_HISM"), ShrubMesh, ShrubTfs);
+			SpawnHismCluster(World, TEXT("WS01_BM01_WoodlandShrubs_FL06_HISM"), ShrubMesh, ShrubTfs, false);
 		}
 		if (KarstCliffMesh)
 		{
-			SpawnHismCluster(World, TEXT("WS01_BM07_KarstCliffEscarpments_RK03_HISM"), KarstCliffMesh, KarstCliffTfs);
+			SpawnHismCluster(World, TEXT("WS01_BM07_KarstCliffEscarpments_RK03_HISM"), KarstCliffMesh, KarstCliffTfs, true);
 		}
-		SpawnHismCluster(World, TEXT("WS01_BM01_OakStumps_HISM"), OakStumpMesh, StumpTfs);
-		SpawnHismCluster(World, TEXT("WS01_BM01_WoodlandFerns_HISM"), FernMesh, FernTfs);
-		SpawnHismCluster(World, TEXT("WS01_BM01_PolytrichumMoss_HISM"), MossCarpetMesh, MossTfs);
-		SpawnHismCluster(World, TEXT("WS01_BM01_WeatheredBark_HISM"), BarkMesh, BarkTfs);
-		SpawnHismCluster(World, TEXT("WS01_BM01_BasaltOutcrops_HISM"), BasaltMesh, BasaltOutcropTfs);
+		SpawnHismCluster(World, TEXT("WS01_BM01_OakStumps_HISM"), OakStumpMesh, StumpTfs, true);
+		SpawnHismCluster(World, TEXT("WS01_BM01_WoodlandFerns_HISM"), FernMesh, FernTfs, false);
+		SpawnHismCluster(World, TEXT("WS01_BM01_PolytrichumMoss_HISM"), MossCarpetMesh, MossTfs, false);
+		SpawnHismCluster(World, TEXT("WS01_BM01_WeatheredBark_HISM"), BarkMesh, BarkTfs, true);
+		SpawnHismCluster(World, TEXT("WS01_BM01_BasaltOutcrops_HISM"), BasaltMesh, BasaltOutcropTfs, true);
 		if (StalactiteMesh)
 		{
-			SpawnHismCluster(World, TEXT("WS01_BM07_CavernStalactitePillars_MN04_HISM"), StalactiteMesh, StalactiteFormationTfs);
+			SpawnHismCluster(World, TEXT("WS01_BM07_CavernStalactitePillars_MN04_HISM"), StalactiteMesh, StalactiteFormationTfs, true);
 		}
-		SpawnHismCluster(World, TEXT("WS01_BM07_CalciteClusters_MN01_HISM"), CalciteMesh, CalciteTfs);
+		SpawnHismCluster(World, TEXT("WS01_BM07_CalciteClusters_MN01_HISM"), CalciteMesh, CalciteTfs, true);
 		if (QuartzMesh)
 		{
-			SpawnHismCluster(World, TEXT("WS01_BM07_QuartzClusters_MN02_HISM"), QuartzMesh, QuartzTfs);
+			SpawnHismCluster(World, TEXT("WS01_BM07_QuartzClusters_MN02_HISM"), QuartzMesh, QuartzTfs, true);
 		}
 		if (MycenaMesh)
 		{
-			SpawnHismCluster(World, TEXT("WS01_BM07_MycenaColonies_FG01_HISM"), MycenaMesh, MycenaClusterTfs);
+			SpawnHismCluster(World, TEXT("WS01_BM07_MycenaColonies_FG01_HISM"), MycenaMesh, MycenaClusterTfs, false);
 		}
 		if (WaterlilyMesh)
 		{
-			SpawnHismCluster(World, TEXT("WS01_BM09_WaterlilyRosettes_FL05_HISM"), WaterlilyMesh, WaterlilyTfs);
+			SpawnHismCluster(World, TEXT("WS01_BM09_WaterlilyRosettes_FL05_HISM"), WaterlilyMesh, WaterlilyTfs, false);
 		}
 		if (MossRockMesh)
 		{
-			SpawnHismCluster(World, TEXT("WS01_BM09_WetlandMossLimestone_RK02_HISM"), MossRockMesh, MossStoneTfs);
+			SpawnHismCluster(World, TEXT("WS01_BM09_WetlandMossLimestone_RK02_HISM"), MossRockMesh, MossStoneTfs, true);
 		}
 
 		// Emerald Tree Frogs perched on floating waterlily pads + Armored Crustaceans on the wetland shore
@@ -3091,7 +3119,7 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 				FTransform(AlignRotatorToSphereUp(CrustPositionOn10KmSphere(-320.0, 180.0, -3.0), 15.0f), CrustPositionOn10KmSphere(-320.0, 180.0, -3.0), FVector(1.75)),
 				FTransform(AlignRotatorToSphereUp(CrustPositionOn10KmSphere(330.0, 190.0, -3.0), -25.0f), CrustPositionOn10KmSphere(330.0, 190.0, -3.0), FVector(1.85))
 			};
-			SpawnHismCluster(SandboxWorld, TEXT("Sandbox_RedPines_TR02"), PineMesh, Pines);
+			SpawnHismCluster(SandboxWorld, TEXT("Sandbox_RedPines_TR02"), PineMesh, Pines, false);
 		}
 		if (StumpMesh)
 		{
@@ -3099,7 +3127,7 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 				FTransform(AlignRotatorToSphereUp(CrustPositionOn10KmSphere(-220.0, 260.0, -8.0), 25.0f), CrustPositionOn10KmSphere(-220.0, 260.0, -8.0), FVector(0.88)),
 				FTransform(AlignRotatorToSphereUp(CrustPositionOn10KmSphere(240.0, 260.0, -8.0), -40.0f), CrustPositionOn10KmSphere(240.0, 260.0, -8.0), FVector(0.88))
 			};
-			SpawnHismCluster(SandboxWorld, TEXT("Sandbox_OakStumps_FL04"), StumpMesh, Stumps);
+			SpawnHismCluster(SandboxWorld, TEXT("Sandbox_OakStumps_FL04"), StumpMesh, Stumps, true);
 		}
 		if (FernMesh)
 		{
@@ -3111,7 +3139,7 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 				const FVector P = CrustPositionOn10KmSphere(FMath::Cos(A) * 340.0, 140.0 + FMath::Sin(A) * 340.0, -1.5);
 				Ferns.Add(FTransform(AlignRotatorToSphereUp(P, i * 31.0f), P, FVector(0.82)));
 			}
-			SpawnHismCluster(SandboxWorld, TEXT("Sandbox_Station1_ForegroundFern_FL02"), FernMesh, Ferns);
+			SpawnHismCluster(SandboxWorld, TEXT("Sandbox_Station1_ForegroundFern_FL02"), FernMesh, Ferns, false);
 		}
 		if (MossMesh)
 		{
@@ -3121,7 +3149,7 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 				const FVector P = CrustPositionOn10KmSphere(-180.0 + (i % 8) * 50.0, 80.0 + (i / 8) * 45.0, -0.2);
 				Mosses.Add(FTransform(AlignRotatorToSphereUp(P, i * 47.0f), P, FVector(2.2)));
 			}
-			SpawnHismCluster(SandboxWorld, TEXT("Sandbox_MossCarpet_FL01"), MossMesh, Mosses);
+			SpawnHismCluster(SandboxWorld, TEXT("Sandbox_MossCarpet_FL01"), MossMesh, Mosses, false);
 		}
 		if (CalciteMesh)
 		{

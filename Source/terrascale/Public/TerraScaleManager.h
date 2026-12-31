@@ -129,9 +129,13 @@ public:
 		float DropletDiameterMm = 6.0f,
 		bool bShiftDiveActive = false) const;
 
-	/** Calibrate `UCineCameraComponent` (`Laowa 24mm f/14 2x Macro Probe` at `Notch 3~4` + `1.0x~2.5x` zoom). */
+	/** Calibrate `UCineCameraComponent` (`Laowa 24mm f/14 2x Macro Probe` at `Notch 3~4` + `1.0x~2.5x` zoom; physical DoF active in Viewfinder). */
 	UFUNCTION(BlueprintCallable, Category = "TerraScale|Optics")
-	void UpdateCineCameraOptics(UCineCameraComponent* CineCamera, float OpticalZoomMultiplier, float FocusDistanceCm) const;
+	void UpdateCineCameraOptics(UCineCameraComponent* CineCamera, float OpticalZoomMultiplier, float FocusDistanceCm, bool bEnablePhysicalDoF = true) const;
+
+	/** Current world-space eye height above the feet (meters), updating continuously during `0.45s` transitions. */
+	UFUNCTION(BlueprintPure, Category = "TerraScale|Scale")
+	double GetCurrentEyeHeightMeters() const { return static_cast<double>(TerraConstants::MacroEyeHeightCm) * CurrentScaleFactorS * 0.01; }
 
 	/** Compute stabilized camera Near Clip plane (cm) for current scale `S`. */
 	UFUNCTION(BlueprintPure, Category = "TerraScale|Optics")

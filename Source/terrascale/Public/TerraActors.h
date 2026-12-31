@@ -278,15 +278,30 @@ public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TerraScale|DiegeticUI")
 	float SettlementToastRemainingSec = 0.0f;
 
+	/** Gimbal-lock-free local camera pitch (-85..+85 deg) relative to spherical / 360-adhesion surface horizon. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TerraScale|Camera")
+	float LocalViewPitchDeg = 0.0f;
+
+	/** Toggleable (`H` key) 1-line bottom Korean controls guide for effortless live playtesting. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TerraScale|DiegeticUI")
+	bool bShowControlsHelpBar = true;
+
+	/** Remaining seconds of `IOR 1.333` refractive water-droplet interior immersion after a `Notch 4` `Shift` dive. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TerraScale|SurfaceTension")
+	float InsideWaterDropletRemainingSec = 0.0f;
+
 	float OrbitalCameraBlendAlpha = 0.0f;
+	float DropletContactCooldownSec = 0.0f;
 
 private:
 	void MoveForward(float Value);
 	void MoveRight(float Value);
+	void LookYaw(float Value);
+	void LookPitch(float Value);
 	void OnAltPressed() { bAltKeyHeld = true; }
 	void OnAltReleased() { bAltKeyHeld = false; }
-	void OnShiftPressed() { bShiftDiveHeld = true; }
-	void OnShiftReleased() { bShiftDiveHeld = false; }
+	void OnShiftPressed();
+	void OnShiftReleased();
 	void OnMouseWheel(float WheelAxis);
 	void OnRightMousePressed();
 	void OnRightMouseReleased();
@@ -306,6 +321,7 @@ private:
 	void OnKeyToggleTabOverlay();
 	void OnKeyToggleVivariumB();
 	void OnKeyToggleQualityF9();
+	void OnKeyToggleHelpH() { bShowControlsHelpBar = !bShowControlsHelpBar; }
 };
 
 /**

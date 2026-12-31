@@ -62,28 +62,32 @@ double UTerraScaleManager::ComputeMaxClearanceScaleFactor(double DesiredScaleS, 
 		}
 	}
 
-	const float CurrentHalfHeightCm = static_cast<float>(TerraConstants::MacroCapsuleHalfHeightCm * CurrentScaleFactorS);
+	float CurrentHalfHeightCm = static_cast<float>(TerraConstants::MacroCapsuleHalfHeightCm * CurrentScaleFactorS);
+	if (const ACharacter* CharOwner = Cast<ACharacter>(Owner))
+	{
+		if (const UCapsuleComponent* Cap = CharOwner->GetCapsuleComponent())
+		{
+			CurrentHalfHeightCm = Cap->GetUnscaledCapsuleHalfHeight();
+		}
+	}
 	const FVector FeetLocationCm = Owner->GetActorLocation() - UpDir * CurrentHalfHeightCm;
 
 	const float DesiredFullHeightCm = static_cast<float>(TerraConstants::MacroEyeHeightCm * DesiredScaleS);
-	// Start the upward ceiling sweep with a current-scale micro-probe sphere right above the feet so a large macro
-	// sphere never spawns ABOVE a 2.2~2.4 cm micro-dungeon bark/moss ceiling!
-	const float ProbeRadiusCm = FMath::Max(0.15f, static_cast<float>(TerraConstants::MacroCapsuleRadiusCm * CurrentScaleFactorS * 0.75));
-	const FVector SweepStart = FeetLocationCm + UpDir * (ProbeRadiusCm + 0.05f);
-	const FVector SweepEnd = FeetLocationCm + UpDir * FMath::Max(ProbeRadiusCm + 0.15f, DesiredFullHeightCm - ProbeRadiusCm);
+	// Start the upward ceiling sweep on ECC_Pawn with a current-scale micro-probe sphere right above the feet so
+	// solid bark/stone ceilings clamp expansion (`EC-01`) while soft non-blocking fern leaves never false-block!
+	const float ProbeRadiusCm = FMath::Max(0.14f, static_cast<float>(TerraConstants::MacroCapsuleRadiusCm * CurrentScaleFactorS * 0.72));
+	const FVector SweepStart = FeetLocationCm + UpDir * (ProbeRadiusCm + 0.12f);
+	const FVector SweepEnd = FeetLocationCm + UpDir * FMath::Max(ProbeRadiusCm + 0.20f, DesiredFullHeightCm - ProbeRadiusCm);
 
 	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(TerraEC01ExpansionSweep), true, Owner);
-	FCollisionObjectQueryParams ObjParams;
-	ObjParams.AddObjectTypesToQuery(ECC_WorldStatic);
-	ObjParams.AddObjectTypesToQuery(ECC_WorldDynamic);
 
 	FHitResult Hit;
-	if (World->SweepSingleByObjectType(
+	if (World->SweepSingleByChannel(
 			Hit,
 			SweepStart,
 			SweepEnd,
 			FQuat::Identity,
-			ObjParams,
+			ECC_Pawn,
 			FCollisionShape::MakeSphere(ProbeRadiusCm),
 			QueryParams))
 	{
@@ -285,14 +289,20 @@ float UTerraScaleManager::ComputeStabilizedNearClipCm() const
 	return FMath::Clamp(static_cast<float>(10.0 * CurrentScaleFactorS), 0.035f, 10.0f);
 }
 
-void UTerraScaleManager::UpdateCineCameraOptics(UCineCameraComponent* CineCamera, float OpticalZoomMultiplier, float FocusDistanceCm) const
+void UTerraScaleManager::UpdateCineCameraOptics(
+	UCineCameraComponent* CineCamera,
+	float OpticalZoomMultiplier,
+	float FocusDistanceCm,
+	bool bEnablePhysicalDoF) const
 {
 	if (!CineCamera)
 	{
 		return;
 	}
 
-	const float ClampedZoom = FMath::Clamp(OpticalZoomMultiplier, TerraConstants::OpticalZoomMin, TerraConstants::OpticalZoomMax);
+	const float ClampedZoom = bEnablePhysicalDoF
+		? FMath::Clamp(OpticalZoomMultiplier, TerraConstants::OpticalZoomMin, TerraConstants::OpticalZoomMax)
+		: 1.0f;
 
 	// Full-frame 36mm x 24mm documentary sensor
 	FCameraFilmbackSettings Filmback = CineCamera->Filmback;
@@ -314,14 +324,30 @@ void UTerraScaleManager::UpdateCineCameraOptics(UCineCameraComponent* CineCamera
 	const float BaseFocalMm = bMacroProbeRegime ? 24.0f : 32.0f;
 	const float PhysicalApertureFStop = bMacroProbeRegime ? 14.0f : 5.6f;
 
-	CineCamera->SetCurrentFocalLength(BaseFocalMm * ClampedZoom);
+	// Subtle cinematic warp-breathing FOV feel during active 0.45s scale transitions
+	float TransitionFocalOffsetMm = 0.0f;
+	if (bIsTransitioningScale)
+	{
+		const float Phase = FMath::Clamp(TransitionElapsedSec / TerraConstants::ScaleTransitionDurationSec, 0.0f, 1.0f);
+		TransitionFocalOffsetMm = -2.2f * FMath::Sin(Phase * PI);
+	}
+
+	CineCamera->SetCurrentFocalLength(FMath::Max(16.0f, BaseFocalMm * ClampedZoom + TransitionFocalOffsetMm));
 	CineCamera->SetCurrentAperture(PhysicalApertureFStop);
 
 	FCameraFocusSettings Focus = CineCamera->FocusSettings;
-	Focus.FocusMethod = ECameraFocusMethod::Manual;
-	Focus.ManualFocusDistance = FMath::Max(0.25f, FocusDistanceCm);
-	Focus.bSmoothFocusChanges = true;
-	Focus.FocusSmoothingInterpSpeed = 12.0f;
+	if (bEnablePhysicalDoF)
+	{
+		Focus.FocusMethod = ECameraFocusMethod::Manual;
+		Focus.ManualFocusDistance = FMath::Max(0.25f, FocusDistanceCm);
+		Focus.bSmoothFocusChanges = true;
+		Focus.FocusSmoothingInterpSpeed = 14.0f;
+	}
+	else
+	{
+		// Crystal-sharp 4K unobstructed vision during normal exploration; physical DoF engages on RMB/V Viewfinder!
+		Focus.FocusMethod = ECameraFocusMethod::Disable;
+	}
 	CineCamera->SetFocusSettings(Focus);
 }
 
@@ -339,18 +365,67 @@ void UTerraScaleManager::ApplyInstantScaleState(double NewScaleS)
 		return;
 	}
 
-	if (ACharacter* Character = Cast<ACharacter>(Owner))
+	UTerraGravityMovementComponent* GravMove = Owner->FindComponentByClass<UTerraGravityMovementComponent>();
+	FVector UpDir = Owner->GetActorUpVector();
+	if (GravMove)
 	{
-		if (UCapsuleComponent* Capsule = Character->GetCapsuleComponent())
-		{
-			const float NewRadius = FMath::Max(0.14f, static_cast<float>(TerraConstants::MacroCapsuleRadiusCm * CurrentScaleFactorS));
-			const float NewHalfHeight = FMath::Max(0.35f, static_cast<float>(TerraConstants::MacroCapsuleHalfHeightCm * CurrentScaleFactorS));
-			Capsule->SetCapsuleSize(NewRadius, NewHalfHeight, true);
-		}
-		Character->BaseEyeHeight = FMath::Max(0.30f, static_cast<float>((TerraConstants::MacroEyeHeightCm * 0.47f) * CurrentScaleFactorS));
+		const FVector GravDir = GravMove->GetGravityDirection();
+		UpDir = GravDir.IsNearlyZero()
+			? GravMove->ComputeSphericalUpVector(Owner->GetActorLocation())
+			: (-GravDir).GetSafeNormal();
+	}
+	if (UpDir.IsNearlyZero())
+	{
+		UpDir = FVector::UpVector;
 	}
 
-	if (UTerraGravityMovementComponent* GravMove = Owner->FindComponentByClass<UTerraGravityMovementComponent>())
+	if (ACharacter* Character = Cast<ACharacter>(Owner))
+	{
+		const float NewRadius = FMath::Max(0.14f, static_cast<float>(TerraConstants::MacroCapsuleRadiusCm * CurrentScaleFactorS));
+		const float NewHalfHeight = FMath::Max(0.35f, static_cast<float>(TerraConstants::MacroCapsuleHalfHeightCm * CurrentScaleFactorS));
+
+		if (UCapsuleComponent* Capsule = Character->GetCapsuleComponent())
+		{
+			const float OldHalfHeight = Capsule->GetUnscaledCapsuleHalfHeight();
+			const FVector OldCenter = Character->GetActorLocation();
+			FVector FeetAnchorCm = OldCenter - UpDir * OldHalfHeight;
+
+			// Snap feet cleanly onto underlying solid floor ONLY when grounded (never pull player out of an active mid-air jump!)
+			if ((!GravMove || !GravMove->IsFalling()) && GetWorld())
+			{
+				FCollisionQueryParams FloorQP(SCENE_QUERY_STAT(TerraScaleFeetAnchor), true, Character);
+				FHitResult FloorHit;
+				const float MaxFloorSnapCm = FMath::Clamp(OldHalfHeight * 0.25f, 0.8f, 6.0f);
+				if (GetWorld()->LineTraceSingleByChannel(
+						FloorHit,
+						OldCenter,
+						FeetAnchorCm - UpDir * MaxFloorSnapCm,
+						ECC_Pawn,
+						FloorQP))
+				{
+					FeetAnchorCm = FloorHit.ImpactPoint;
+				}
+			}
+
+			Capsule->SetCapsuleSize(NewRadius, NewHalfHeight, true);
+
+			if (!FMath::IsNearlyEqual(OldHalfHeight, NewHalfHeight, 1e-4f))
+			{
+				const FVector PinnedCenterCm = FeetAnchorCm + UpDir * (NewHalfHeight + 0.015f);
+				Character->SetActorLocation(PinnedCenterCm, false, nullptr, ETeleportType::TeleportPhysics);
+			}
+		}
+
+		// Continuously scale 1st-person CineCamera eye offset (`+74.8 cm` at Notch 1 down to `+0.31 cm` -> `6.6 mm` total eye height at Notch 4!)
+		const float EyeOffsetFromCenterCm = NewHalfHeight * 0.88f;
+		Character->BaseEyeHeight = EyeOffsetFromCenterCm;
+		if (UCineCameraComponent* CineCam = Character->FindComponentByClass<UCineCameraComponent>())
+		{
+			CineCam->SetRelativeLocation(FVector(0.0f, 0.0f, EyeOffsetFromCenterCm));
+		}
+	}
+
+	if (GravMove)
 	{
 		bool bEnable360Adhesion = (CurrentNotch == ETerraScaleNotch::Notch4_Micro_7mm);
 		if (!bEnable360Adhesion)

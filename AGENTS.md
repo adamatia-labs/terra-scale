@@ -48,8 +48,8 @@
 
 ## 4. 코어 게임플레이 루프 및 `WS_01` 수직 단면 기준 (`Small Earth v2.3`)
 1. **구면 중력 & 4단계 지상 스케일 + 성층권 궤도 뷰:**
-   - 행성 중심 `(0, 0, 0)`, 해수면 반지름 `R = 10,000.0 m`(`1,000,000 cm`) 구심 중력(`UTerraGravityMovementComponent::SetGravityDirection`) 및 쿼터니언 동적 업벡터 정렬, 미시 이동 시 `SetNewWorldOrigin` 동적 원점 리베이싱 지원.
-   - `Alt + 휠`(`0.45초` 부드러운 스냅 보간) 지상 4단계 눈높이(`UTerraScaleManager`):
+   - 행성 중심 `(0, 0, 0)`, 해수면 반지름 `R = 10,000.0 m`(`1,000,000 cm`) 구심 중력(`UTerraGravityMovementComponent::SetGravityDirection`) 및 쿼터니언 동적 업벡터 정렬, 미시 이동 시 LWC 64-bit 로컬 기준점(`LocalMicroReferenceOriginCm`) 앵커링(`SetNewWorldOrigin` 미사용으로 `GPUScene` 광원 충돌 원천 차단) 지원.
+   - `Alt + 휠` 및 숫자키 `1~4` / 넘패드 `1~4` (`0.45초` 발바닥 지면 고정 연속 눈높이 스냅 보간) 지상 4단계 눈높이(`UTerraScaleManager`):
      - `Notch 1`: `1.70 m` (`S = 1.000000`, `X` 키 직행, 인간 거시 탐험)
      - `Notch 2`: `18.0 cm` (`S = 0.105882`, 소동물·수풀·나비·수련)
      - `Notch 3`: `3.5 cm` (`S = 0.020588`, 청개구리·발광 버섯·방해석·석영 결정 클러스터)

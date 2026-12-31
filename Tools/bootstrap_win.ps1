@@ -92,7 +92,7 @@ Write-Host "==> [3/4] Authoring/Binding 7 Master Substrate Materials (4K Alpha C
 & $EditorCmd $UProject -run=pythonscript "-script=$BuildWorldPy" -AllowCommandletRendering -unattended -nop4 -nosplash
 if ($LASTEXITCODE -ne 0) { throw "build_ws01_world.py failed ($LASTEXITCODE)" }
 
-Write-Host "==> [4/4] Running 5-Gate Headless UE Automation Suite (TerraScale.Gate1..Gate5)..." -ForegroundColor Cyan
+Write-Host "==> [4/4] Running 6-Gate Headless UE Automation Suite (TerraScale.Gate1..Gate4, Gate4b, Gate5)..." -ForegroundColor Cyan
 & $EditorCmd $UProject -ExecCmds="Automation RunTests TerraScale.Gate; Quit" -unattended -nop4 -nosplash -NullRHI
 if ($LASTEXITCODE -ne 0) { throw "Automation Gate Suite failed ($LASTEXITCODE)" }
 
@@ -100,4 +100,4 @@ Write-Host ""
 Write-Host "[SUCCESS] TERRA SCALE (Small Earth v2.4 — Default 4K Ground-Truth) Windows Win64 bootstrap complete!" -ForegroundColor Green
 Write-Host "  - Open in Editor : $UProject"
 Write-Host "  - Ledger         : $(Join-Path $ProjectDir 'Saved\RemotePullLedger.json')"
-Write-Host "  - 5-Gate Report  : $(Join-Path $ProjectDir 'Saved\Reports\WS01_Verification_Report.md')"
+Write-Host "  - 6-Gate Report  : $(Join-Path $ProjectDir 'Saved\Reports\WS01_Verification_Report.md')"

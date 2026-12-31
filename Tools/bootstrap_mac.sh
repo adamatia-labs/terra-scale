@@ -3,7 +3,7 @@
 # TERRA SCALE (Small Earth v2.4) — macOS Apple Silicon (Metal SM6) One-Click Bootstrap
 # Default Mode: 4K_UNDECIMATED_DIRECT (23 Lossless 4K Scans + Canopy Trees + 3x 4K 16-bit PBR Terrain Surfaces)
 # Usage:
-#   ./Tools/bootstrap_mac.sh                 # Build Editor + Pull 4K Scans & Surfaces + Bind Substrate + Run 5 Gates
+#   ./Tools/bootstrap_mac.sh                 # Build Editor + Pull 4K Scans & Surfaces + Bind Substrate + Run 6 Gates
 #   ./Tools/bootstrap_mac.sh --with-game     # Also compile standalone Game Target (WITH_EDITOR=0)
 #   ./Tools/bootstrap_mac.sh --rebuild-maps  # Force regenerate L_WS01_VerticalSlice & L_Dev_Sandbox
 # =============================================================================
@@ -55,7 +55,7 @@ echo "==> [2/4] Pulling 23 Lossless 4K Real-Scan Specimens + Canopy Trees + 4K 1
 echo "==> [3/4] Authoring/Binding 7 Master Substrate Materials (4K Alpha Cutout + Nanite Terrain Tessellation) & Maps..."
 "${EDITOR_CMD}" "${UPROJECT}" -run=pythonscript -script="${PROJECT_DIR}/Tools/UE5/build_ws01_world.py" -AllowCommandletRendering -unattended -nop4 -nosplash
 
-echo "==> [4/4] Running 5-Gate Headless UE Automation Suite (TerraScale.Gate1..Gate5)..."
+echo "==> [4/4] Running 6-Gate Headless UE Automation Suite (TerraScale.Gate1..Gate4, Gate4b, Gate5)..."
 "${EDITOR_CMD}" "${UPROJECT}" -ExecCmds="Automation RunTests TerraScale.Gate; Quit" -unattended -nop4 -nosplash -NullRHI
 
 echo ""

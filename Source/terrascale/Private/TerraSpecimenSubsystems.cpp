@@ -570,6 +570,7 @@ FName UTerraSpecimenFocusSubsystem::EvaluateViewfinderFrame(
 		const_cast<USpecimenRegistrySubsystem*>(Registry)->AutoBindImportedSpecimenMeshes();
 
 		const float MaxTraceRangeCm = static_cast<float>(FMath::Clamp(3400.0 * FMath::Pow(ActiveScaleS, 0.72), 24.0, 3600.0));
+		CenterSightlineHitDistanceCm = static_cast<float>(FMath::Clamp(240.0 * ActiveScaleS, 1.4, 240.0));
 		FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(TerraOpticalViewfinderTrace), true);
 		for (TActorIterator<APawn> PawnIt(W); PawnIt; ++PawnIt)
 		{
@@ -603,6 +604,10 @@ FName UTerraSpecimenFocusSubsystem::EvaluateViewfinderFrame(
 			FHitResult SingleHit;
 			if (W->LineTraceSingleByChannel(SingleHit, CameraWorldLocationCm, CameraWorldLocationCm + RayDir * MaxTraceRangeCm, ECC_Visibility, QueryParams))
 			{
+				if (RayIdx == 0 && SingleHit.Distance > 0.2f)
+				{
+					CenterSightlineHitDistanceCm = SingleHit.Distance;
+				}
 				Hits.Add(SingleHit);
 			}
 

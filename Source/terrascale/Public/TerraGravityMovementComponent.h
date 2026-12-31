@@ -43,9 +43,17 @@ public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TerraScale|ScaleKinematics")
 	float CurrentTerminalFallSpeedCmPerSec = 5300.0f;
 
-	/** Count of dynamic world origin rebases executed during micro-scale traversal. */
+	/** Count of dynamic LWC micro-reference origin updates executed during micro-scale traversal. */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TerraScale|OriginRebasing")
 	int32 OriginRebaseCount = 0;
+
+	/** High-precision LWC local micro-reference origin (updated without destructive mid-tick SetNewWorldOrigin). */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TerraScale|OriginRebasing")
+	FVector LocalMicroReferenceOriginCm = FVector::ZeroVector;
+
+	/** True when Shift sprint / micro surface-tension dive boost is held. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TerraScale|ScaleKinematics")
+	bool bSprintOrDiveBoostActive = false;
 
 	/** Compute radial outward normal (`Up`) from `PlanetCenterWorldCm` to `WorldLocationCm` (gimbal-lock free). */
 	UFUNCTION(BlueprintPure, Category = "TerraScale|SphericalGravity")
@@ -62,6 +70,10 @@ public:
 	/** Apply scale-coupled movement speed, step height, gravity scale, and micro Reynolds terminal velocity. */
 	UFUNCTION(BlueprintCallable, Category = "TerraScale|ScaleKinematics")
 	void ApplyScaleKinematics(double InScaleFactorS, bool bEnable360Adhesion);
+
+	/** Toggle Shift sprint / micro water-droplet dive velocity boost (`1.85x`). */
+	UFUNCTION(BlueprintCallable, Category = "TerraScale|ScaleKinematics")
+	void SetSprintOrDiveBoost(bool bEnabled);
 
 	/** Override adhesion surface normal directly (used by stem/ceiling walkers and deterministic tests). */
 	UFUNCTION(BlueprintCallable, Category = "TerraScale|SurfaceAdhesion")

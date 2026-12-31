@@ -149,6 +149,10 @@ public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TerraScale|OpticalFocus")
 	float LockedSpecimenDistanceCm = 120.0f;
 
+	/** Real-time center sightline surface hit distance (cm) for crisp viewfinder autofocus even before specimen lock. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TerraScale|OpticalFocus")
+	float CenterSightlineHitDistanceCm = 120.0f;
+
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TerraScale|OpticalFocus")
 	bool bLockedTargetHasEureka = false;
 
