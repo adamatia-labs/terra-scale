@@ -280,8 +280,13 @@ private:
 	void OnLeftMousePressed();
 	void OnLeftMouseReleased();
 	void OnKeyMacroNotch1();
+	void OnKeyNotch2();
+	void OnKeyNotch3();
 	void OnKeyMicroNotch4();
 	void OnKeyOrbitalGlobeM();
+	void OnKeyToggleViewfinderV();
+	void OnKeyZoomInBracket();
+	void OnKeyZoomOutBracket();
 	void OnKeyToggleTabOverlay();
 	void OnKeyToggleVivariumB();
 	void OnKeyToggleQualityF9();

@@ -400,11 +400,15 @@ void ATerraExplorerCharacter::SetupPlayerInputComponent(UInputComponent* PlayerI
 		return;
 	}
 
-	PlayerInputComponent->BindAxis(TEXT("MouseX"), this, &APawn::AddControllerYawInput);
-	PlayerInputComponent->BindAxis(TEXT("MouseY"), this, &APawn::AddControllerPitchInput);
+	PlayerInputComponent->BindAxis(TEXT("MoveForward"), this, &ATerraExplorerCharacter::MoveForward);
+	PlayerInputComponent->BindAxis(TEXT("MoveRight"), this, &ATerraExplorerCharacter::MoveRight);
+	PlayerInputComponent->BindAxis(TEXT("LookYaw"), this, &APawn::AddControllerYawInput);
+	PlayerInputComponent->BindAxis(TEXT("LookPitch"), this, &APawn::AddControllerPitchInput);
 
 	PlayerInputComponent->BindKey(EKeys::LeftAlt, IE_Pressed, this, &ATerraExplorerCharacter::OnAltPressed);
 	PlayerInputComponent->BindKey(EKeys::LeftAlt, IE_Released, this, &ATerraExplorerCharacter::OnAltReleased);
+	PlayerInputComponent->BindKey(EKeys::RightAlt, IE_Pressed, this, &ATerraExplorerCharacter::OnAltPressed);
+	PlayerInputComponent->BindKey(EKeys::RightAlt, IE_Released, this, &ATerraExplorerCharacter::OnAltReleased);
 	PlayerInputComponent->BindKey(EKeys::LeftShift, IE_Pressed, this, &ATerraExplorerCharacter::OnShiftPressed);
 	PlayerInputComponent->BindKey(EKeys::LeftShift, IE_Released, this, &ATerraExplorerCharacter::OnShiftReleased);
 	PlayerInputComponent->BindAxisKey(EKeys::MouseWheelAxis, this, &ATerraExplorerCharacter::OnMouseWheel);
@@ -415,8 +419,20 @@ void ATerraExplorerCharacter::SetupPlayerInputComponent(UInputComponent* PlayerI
 	PlayerInputComponent->BindKey(EKeys::LeftMouseButton, IE_Pressed, this, &ATerraExplorerCharacter::OnLeftMousePressed);
 	PlayerInputComponent->BindKey(EKeys::LeftMouseButton, IE_Released, this, &ATerraExplorerCharacter::OnLeftMouseReleased);
 
+	// Direct scale notch shortcuts (X/Z + 1/2/3/4 for MacBook trackpad ergonomics)
 	PlayerInputComponent->BindKey(EKeys::X, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyMacroNotch1);
 	PlayerInputComponent->BindKey(EKeys::Z, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyMicroNotch4);
+	PlayerInputComponent->BindKey(EKeys::One, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyMacroNotch1);
+	PlayerInputComponent->BindKey(EKeys::Two, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyNotch2);
+	PlayerInputComponent->BindKey(EKeys::Three, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyNotch3);
+	PlayerInputComponent->BindKey(EKeys::Four, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyMicroNotch4);
+
+	// MacBook trackpad-friendly Optical Viewfinder (V toggle, [ / ] zoom, R rack focus)
+	PlayerInputComponent->BindKey(EKeys::V, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyToggleViewfinderV);
+	PlayerInputComponent->BindKey(EKeys::RightBracket, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyZoomInBracket);
+	PlayerInputComponent->BindKey(EKeys::LeftBracket, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyZoomOutBracket);
+	PlayerInputComponent->BindKey(EKeys::R, IE_Pressed, this, &ATerraExplorerCharacter::OnMiddleMousePressed);
+
 	PlayerInputComponent->BindKey(EKeys::M, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyOrbitalGlobeM);
 	PlayerInputComponent->BindKey(EKeys::Tab, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyToggleTabOverlay);
 	PlayerInputComponent->BindKey(EKeys::B, IE_Pressed, this, &ATerraExplorerCharacter::OnKeyToggleVivariumB);
@@ -516,8 +532,43 @@ void ATerraExplorerCharacter::OnLeftMouseReleased()
 }
 
 void ATerraExplorerCharacter::OnKeyMacroNotch1() { ScaleManager->JumpToMacroNotch1(); }
+void ATerraExplorerCharacter::OnKeyNotch2() { ScaleManager->RequestScaleNotch(ETerraScaleNotch::Notch2_Meso_18cm, false); }
+void ATerraExplorerCharacter::OnKeyNotch3() { ScaleManager->RequestScaleNotch(ETerraScaleNotch::Notch3_Amphibian_35mm, false); }
 void ATerraExplorerCharacter::OnKeyMicroNotch4() { ScaleManager->JumpToMicroNotch4(); }
 void ATerraExplorerCharacter::OnKeyOrbitalGlobeM() { ScaleManager->ToggleOrbitalGlobeMode(); }
+
+void ATerraExplorerCharacter::OnKeyToggleViewfinderV()
+{
+	if (UWorld* W = GetWorld())
+	{
+		if (UTerraSpecimenFocusSubsystem* FocusSub = W->GetSubsystem<UTerraSpecimenFocusSubsystem>())
+		{
+			FocusSub->SetViewfinderActive(!FocusSub->bViewfinderActiveRMB);
+		}
+	}
+}
+
+void ATerraExplorerCharacter::OnKeyZoomInBracket()
+{
+	if (UWorld* W = GetWorld())
+	{
+		if (UTerraSpecimenFocusSubsystem* FocusSub = W->GetSubsystem<UTerraSpecimenFocusSubsystem>())
+		{
+			FocusSub->AdjustOpticalZoom(0.25f);
+		}
+	}
+}
+
+void ATerraExplorerCharacter::OnKeyZoomOutBracket()
+{
+	if (UWorld* W = GetWorld())
+	{
+		if (UTerraSpecimenFocusSubsystem* FocusSub = W->GetSubsystem<UTerraSpecimenFocusSubsystem>())
+		{
+			FocusSub->AdjustOpticalZoom(-0.25f);
+		}
+	}
+}
 
 void ATerraExplorerCharacter::OnKeyToggleTabOverlay()
 {
