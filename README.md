@@ -1,16 +1,18 @@
-# TERRA SCALE (Small Earth v2.3)
+# TERRA SCALE (Small Earth v2.4 — Default 4K Ground-Truth Edition)
 
 **1st-Person Seamless Multi-Scale Ecology Scan Survival, Civilization Tech Tree & Base Vivarium Sandbox**  
 *Engine: Unreal Engine 5.9 (macOS Apple Silicon Metal SM6 + Windows 11 MSVC DX12 SM6 Cross-Platform)*
 
 ---
 
-## 핵심 아키텍처 (Stateless Git + Remote Real-Scan Pull)
-- 이 저장소에는 대용량 실스캔 바이너리(`Content/TerraScale/Specimens/`)를 직접 커밋하지 않습니다.
-- 새 PC(Windows 데스크탑 또는 MacBook)에서 클론한 뒤 아래 **부트스트랩 스크립트 1줄**만 실행하면:
+## 핵심 아키텍처 (Stateless Git + Default 4K Un-Decimated Photogrammetry Pull)
+- 이 저장소에는 대용량 실스캔 바이너리(`Content/TerraScale/Specimens/`)를 직접 커밋하지 않습니다(`max tracked file < 2 MB`).
+- 새 PC(Windows 데스크탑 또는 MacBook)에서 클론한 뒤 아래 **부트스트랩 스크립트 1줄**만 실행하면 **기본값(`4K_UNDECIMATED_DIRECT`)**으로 최고 화질 에셋과 월드가 자동 세팅됩니다:
   1. C++20 에디터 모듈(`terrascaleEditor`) 자동 빌드
-  2. `adamatia-labs/terra-scale-modelling`의 `latest-specimens` 릴리스에서 **17종 실스캔 에셋(4K~8K SVT + 16-bit 변위맵 + 무손실 Nanite + 1:1 cm 소켓) 및 16-bit GIS 수계 보정 하이트맵** 증분 스트리밍 반입 (`Content/TerraScale/Specimens/` 및 패키징용 `Content/TerraScale/Data/specimen_manifest.terramanifest` 자동 동기화)
-  3. 7종 물리 기반 마스터 Substrate 머티리얼(`MM_Terra_*`), 연속 구면 GIS 지형(`SM_WS01_SphericalTerrainCrust`)·굴절 수면(`SM_WS01_WetlandWaterSurface`) 생성 및 2,392개 실스캔 인스턴스가 배치된 `L_WS01_VerticalSlice` · `L_Dev_Sandbox` 맵 구성
+  2. **23종 무감축 `4K` 실스캔 표본 + 수관 교목 + 3종 지면 전용 `4K` 16-bit PBR Surface** 자동 증분 스트리밍 반입:
+     - `adamatia-labs/terra-scale-modelling` (`latest-specimens`): 정본 `specimen_manifest.json`, 박물관·Micro-CT 동물/광물 스캔(`CR_01~16`, `MN_01~04`, `FG_01` 및 `1:1 cm` 소켓), `16-bit` 수계 보정 GIS DEM 하이트맵
+     - Poly Haven REST 직반입 (`4K_UNDECIMATED_CENTERED_V24`): 무감축 원본 하이폴리 식생·암석(`41K ~ 4.65M tris`), 수관 교목(`TR_01` 신갈나무 `tree_small_02`, `TR_02` 적송, `TR_03` 뿌리 아치, `TR_04` 이끼 고사목, `FL_06` 관목, `RK_03` 카르스트 절벽), Unreal 전용 `4K` DirectX 노멀(`nor_dx_4k`), **`4K` 상주 PNG 알파 컷아웃(`alpha_4k.png` + Nanite `PreserveArea`)**, 그리고 지면 Nanite 테셀레이션용 **3대 바이옴 `4K` 심리스 PBR Surface + `16-bit` 변위맵(`forrest_ground_01`, `mossy_rock`, `brown_mud_leaves_01`)**
+  3. 7종 물리 기반 마스터 Substrate 머티리얼(`MM_Terra_*`), `16-bit` Nanite 테셀레이션이 적용된 연속 구면 GIS 지형(`SM_WS01_SphericalTerrainCrust`)·굴절 수면(`SM_WS01_WetlandWaterSurface`), 볼류메트릭 포그(`ExponentialHeightFog`) 수관 채광이 결합된 `L_WS01_VerticalSlice` · `L_Dev_Sandbox` 맵 구성
   4. 5대 헤드리스 자동화 게이트(`TerraScale.Gate1 ~ Gate5`) 검증 및 `Saved/Reports/WS01_Verification_Report.md` 생성까지 한 번에 완료됩니다.
 
 ---
@@ -22,7 +24,7 @@
 git clone https://github.com/adamatia-labs/terra-scale.git
 cd terra-scale
 
-# 에디터 빌드 + 17종 실스캔 에셋 반입 + Substrate 바인딩 + 5대 게이트 검증
+# 에디터 빌드 + 23종 4K 무감축 실스캔/수관 교목/지면 PBR 반입 + Substrate 바인딩 + 5대 게이트 검증
 .\Tools\bootstrap_win.ps1
 
 # (선택) 단독 실행용 Game 타깃(WITH_EDITOR=0)까지 함께 빌드할 때
@@ -37,7 +39,7 @@ cd terra-scale
 git clone https://github.com/adamatia-labs/terra-scale.git ~/dev/terra-scale
 cd ~/dev/terra-scale
 
-# 에디터 빌드 + 17종 실스캔 에셋 반입 + Substrate 바인딩 + 5대 게이트 검증
+# 에디터 빌드 + 23종 4K 무감축 실스캔/수관 교목/지면 PBR 반입 + Substrate 바인딩 + 5대 게이트 검증
 ./Tools/bootstrap_mac.sh
 
 # (선택) 단독 실행용 Game 타깃(WITH_EDITOR=0)까지 함께 빌드할 때

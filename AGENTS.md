@@ -34,10 +34,12 @@
 
 ---
 
-## 3. 원격 실스캔 에셋 파이프라인 규칙 (`Tools/UE5/ue5_remote_pull.py`)
-- 에이전트가 임의의 더미 도형(Cube/Sphere 조합)으로 자연물 표본을 조립하는 것을 금지한다.
-- `Tools/UE5/ue5_remote_pull.py`를 통해 `https://api.github.com/repos/adamatia-labs/terra-scale-modelling/releases/tags/latest-specimens`에서 매니페스트와 번들을 OS 임시 폴더(`tempfile.TemporaryDirectory()`)로 스트리밍 수신해 `/Game/TerraScale/Specimens/` 하위로 무손실 반입한 뒤 임시 파일을 즉시 삭제한다.
-- `Saved/RemotePullLedger.json`의 SHA-256 해시 원장으로 변경·누락 에셋만 증분 동기화하며, 런타임 `USpecimenRegistrySubsystem`이 즉시 읽을 수 있는 정본 매니페스트 스냅샷을 동기화한다.
+## 3. 원격 실스캔 에셋 파이프라인 규칙 (`Tools/UE5/ue5_remote_pull.py` — 기본 `4K` 무감축 직반입 모드)
+- 에이전트가 임의의 더미 도형(Cube/Sphere 조합)이나 웹용 `1K`·로우폴리 감축본으로 자연물 환경을 구성하는 것을 금지한다.
+- **기본 동작(`4K_UNDECIMATED_DIRECT`):** `Tools/UE5/ue5_remote_pull.py` 실행 시 기본적으로 아래 두 소스를 OS 임시 폴더(`tempfile.TemporaryDirectory()`)에 병렬 스트리밍해 `/Game/TerraScale/Specimens/`에 무손실 반입한 뒤 임시 파일을 즉시 삭제한다:
+  1. `adamatia-labs/terra-scale-modelling`의 `latest-specimens` 릴리스: 정본 `specimen_manifest.json`, 박물관·Micro-CT 동물/광물 스캔(`CR_01~16`, `MN_01~04`, `FG_01` 및 `1:1 cm` 소켓), `16-bit` 수계 보정 GIS 하이트맵(`heightmap_hydro_16bit.png`).
+  2. **Poly Haven `4K` 무감축 원천 포토그래메트리 직반입 (`https://api.polyhaven.com`):** 식생·암석(`FL_01~05`, `RK_01~02`)의 웹용 `1K` 감축본을 원본 무감축 하이폴리 메쉬(`41K ~ 4.65M tris`) + `4K` DirectX 노멀(`nor_dx_4k`) + **`4K` 비-VT 상주 원본 PNG 알파 컷아웃(`alpha_4k.png`)** + `16-bit` 변위맵(`disp_4k.png`)으로 자동 승격하고, **수관 교목(`TR_01` 신갈나무 `tree_small_02`, `TR_02` 적송 `398K tris`) · 노출 뿌리 아치(`TR_03` `225K tris`) · 고사목 통나무(`TR_04` `155K tris`) · 관목(`FL_06`) · 암벽(`RK_03`)** 및 **3대 바이옴 지면 전용 `4K` 심리스 PBR Surface(`forrest_ground_01`, `mossy_rock`, `brown_mud_leaves_01` + `16-bit` Nanite 지면 변위맵)**를 기본 세트로 반입·도감 바인딩한다.
+- `Saved/RemotePullLedger.json`의 SHA-256 해시 및 `qualityTier` 원장으로 변경·누락 에셋만 증분 동기화하며, 런타임 `USpecimenRegistrySubsystem`이 즉시 읽을 수 있는 정본 매니페스트 스냅샷(`specimen_manifest.terramanifest`)을 동기화한다.
 - **단위 중복 변환 엄금 (`×100` 금지):**
   - `.glb` 메쉬 버텍스는 미터(`m`) 단위이므로 UE Interchange 반입 시 자동 `×100(cm)` 변환된다.
   - 반면 매니페스트의 `outputs.socketsCm`(`ue5ZUpCentimeters`) 좌표는 **이미 센티미터(`1 UU = 1 cm`) 단위**이므로 `UStaticMeshSocket::RelativeLocation` 생성 시 절대 `100`을 중복해서 곱하지 않고 `1:1` 그대로 `FVector`에 대입한다.

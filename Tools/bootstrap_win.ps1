@@ -1,6 +1,7 @@
 ﻿<#
 .SYNOPSIS
-  TERRA SCALE (Small Earth v2.3) — Windows 11 (MSVC / DX12 SM6 / UE 5.9) One-Click Bootstrap
+  TERRA SCALE (Small Earth v2.4) — Windows 11 (MSVC / DX12 SM6 / UE 5.9) One-Click Bootstrap
+  Default Mode: 4K_UNDECIMATED_DIRECT (23 Lossless 4K Scans + Canopy Trees + 3x 4K 16-bit PBR Terrain Surfaces)
 .USAGE
   .\Tools\bootstrap_win.ps1
   .\Tools\bootstrap_win.ps1 -WithGame
@@ -83,11 +84,11 @@ if ($WithGame) {
     if ($LASTEXITCODE -ne 0) { throw "terrascale standalone Win64 build failed ($LASTEXITCODE)" }
 }
 
-Write-Host "==> [2/4] Pulling 17 Lossless Real-Scan Specimens from GitHub Releases (latest-specimens)..." -ForegroundColor Cyan
+Write-Host "==> [2/4] Pulling 23 Lossless 4K Real-Scan Specimens + Canopy Trees + 4K 16-bit Terrain Surfaces (Default 4K Mode)..." -ForegroundColor Cyan
 & $EditorCmd $UProject -run=pythonscript "-script=$PullPy" -unattended -nop4 -nosplash -NullRHI
 if ($LASTEXITCODE -ne 0) { throw "ue5_remote_pull.py failed ($LASTEXITCODE)" }
 
-Write-Host "==> [3/4] Authoring/Binding 7 Master Substrate Materials, GIS Spherical Terrain & Verifying Maps..." -ForegroundColor Cyan
+Write-Host "==> [3/4] Authoring/Binding 7 Master Substrate Materials (4K Alpha Cutout + Nanite Terrain Tessellation) & Maps..." -ForegroundColor Cyan
 & $EditorCmd $UProject -run=pythonscript "-script=$BuildWorldPy" -AllowCommandletRendering -unattended -nop4 -nosplash
 if ($LASTEXITCODE -ne 0) { throw "build_ws01_world.py failed ($LASTEXITCODE)" }
 
@@ -96,7 +97,7 @@ Write-Host "==> [4/4] Running 5-Gate Headless UE Automation Suite (TerraScale.Ga
 if ($LASTEXITCODE -ne 0) { throw "Automation Gate Suite failed ($LASTEXITCODE)" }
 
 Write-Host ""
-Write-Host "[SUCCESS] TERRA SCALE (Small Earth v2.3) Windows Win64 bootstrap complete!" -ForegroundColor Green
+Write-Host "[SUCCESS] TERRA SCALE (Small Earth v2.4 — Default 4K Ground-Truth) Windows Win64 bootstrap complete!" -ForegroundColor Green
 Write-Host "  - Open in Editor : $UProject"
 Write-Host "  - Ledger         : $(Join-Path $ProjectDir 'Saved\RemotePullLedger.json')"
 Write-Host "  - 5-Gate Report  : $(Join-Path $ProjectDir 'Saved\Reports\WS01_Verification_Report.md')"

@@ -17,8 +17,10 @@
 #if WITH_EDITOR
 #include "AssetCompilingManager.h"
 #include "AssetRegistry/AssetRegistryModule.h"
+#include "Async/ParallelFor.h"
 #include "ContentStreaming.h"
 #include "Components/DirectionalLightComponent.h"
+#include "Components/ExponentialHeightFogComponent.h"
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Components/PostProcessComponent.h"
@@ -28,11 +30,13 @@
 #include "Components/VolumetricCloudComponent.h"
 #include "EditorAssetLibrary.h"
 #include "Engine/DirectionalLight.h"
+#include "Engine/ExponentialHeightFog.h"
 #include "Engine/PostProcessVolume.h"
 #include "Engine/SkyLight.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "Factories/MaterialFactoryNew.h"
 #include "Factories/MaterialInstanceConstantFactoryNew.h"
 #include "FileHelpers.h"
@@ -48,6 +52,7 @@
 #include "Materials/MaterialExpressionLinearInterpolate.h"
 #include "Materials/MaterialExpressionMultiply.h"
 #include "Materials/MaterialExpressionQualitySwitch.h"
+#include "Materials/MaterialExpressionSaturate.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
 #include "Materials/MaterialExpressionSine.h"
 #include "Materials/MaterialExpressionSubstrate.h"
@@ -98,10 +103,19 @@ bool UTerraEditorPipelineLibrary::ApplyLosslessNaniteAndDirectCmSockets(
 	Nanite.bEnabled = true;
 	Nanite.bExplicitTangents = true;
 	Nanite.bLerpUVs = true;
+	Nanite.TargetMinimumResidencyInKB = MAX_uint32; // Keep 100% of 4K photogrammetry Nanite clusters immediately resident in VRAM (zero 4K->root-page pop-in!)
 	Nanite.KeepPercentTriangles = 1.0f;
 	Nanite.TrimRelativeError = 0.0f;
-	Nanite.FallbackPercentTriangles = 1.0f;
+	// Critical for Apple Silicon Metal SM6 (and any non-64-bit-image-atomic RHI pass):
+	// ENaniteFallbackTarget::Auto decimates 1M-tri trees down to ~4K origami tris; PercentTriangles keeps full photogrammetry detail!
+	Nanite.FallbackTarget = ENaniteFallbackTarget::PercentTriangles;
+	const bool bUltraDenseCanopy = Mesh->GetName().Contains(TEXT("SM_TR_01"));
+	Nanite.FallbackPercentTriangles = bUltraDenseCanopy ? 0.30f : 1.0f;
 	Nanite.FallbackRelativeError = 0.0f;
+	if (Mesh->GetOutermost()->GetName().Contains(TEXT("/FLORA/")))
+	{
+		Nanite.ShapePreservation = ENaniteShapePreservation::PreserveArea;
+	}
 	Mesh->SetNaniteSettings(Nanite);
 
 	const int32 NumSockets = FMath::Min(SocketNames.Num(), SocketLocationsCmDirect.Num());
@@ -403,6 +417,220 @@ namespace TerraEditorInternal
 		SavePackageDirect(Mat->GetOutermost(), Mat);
 	}
 
+	/**
+	 * True 4K Jump-Flooding (JFA) UV Edge-Color Dilation for Alpha-Masked Photogrammetry Foliage:
+	 * Poly Haven's `*_diff_4k.jpg` foliage maps store leaves/moss over a pure white (255,255,255) background (up to 94% of texels on `moss_01`).
+	 * Without UV edge-color dilation, mipmaps 1..12 average that white background directly into leaf blades and distant canopy crowns.
+	 * This floods every background & JPEG-halo pixel (`Alpha < 0.72`) with the exact RGB of its nearest clean interior leaf texel across all 4K mips.
+	 */
+	static bool DilateFoliageBaseColorFromAlphaMask(UTexture2D* BaseColorTex, UTexture2D* AlphaTex)
+	{
+		if (!BaseColorTex || !AlphaTex || !BaseColorTex->Source.IsValid() || !AlphaTex->Source.IsValid())
+		{
+			return false;
+		}
+
+		FImage RawBaseImg;
+		FImage RawAlphaImg;
+		if (!BaseColorTex->Source.GetMipImage(RawBaseImg, 0) || !AlphaTex->Source.GetMipImage(RawAlphaImg, 0))
+		{
+			return false;
+		}
+
+		FImage BaseBgra;
+		RawBaseImg.CopyTo(BaseBgra, ERawImageFormat::BGRA8, EGammaSpace::sRGB);
+		FImage AlphaG16;
+		RawAlphaImg.CopyTo(AlphaG16, ERawImageFormat::G16, EGammaSpace::Linear);
+
+		const int32 BW = BaseBgra.SizeX;
+		const int32 BH = BaseBgra.SizeY;
+		const int32 AW = AlphaG16.SizeX;
+		const int32 AH = AlphaG16.SizeY;
+		if (BW <= 4 || BH <= 4 || AW <= 4 || AH <= 4)
+		{
+			return false;
+		}
+
+		TArrayView64<FColor> Pixels = BaseBgra.AsBGRA8();
+		const TArrayView64<const uint16> AlphaPx = AlphaG16.AsG16();
+		const int64 NumPx = static_cast<int64>(BW) * static_cast<int64>(BH);
+
+		// Fast idempotency check: Poly Haven foliage JPGs use pure black (Luma < 6) or pure white (Luma > 215) in Alpha==0.
+		// Once JFA dilates the background with real chlorophyll leaf colors (Luma ~ 45..135), skip on subsequent runs!
+		int64 TransparentCount = 0;
+		int64 TransparentLumaSum = 0;
+		const int32 StrideCheck = FMath::Max(1, BW / 256);
+		for (int32 Y = 0; Y < BH; Y += StrideCheck)
+		{
+			const int32 AY = FMath::Clamp((Y * AH) / BH, 0, AH - 1);
+			for (int32 X = 0; X < BW; X += StrideCheck)
+			{
+				const int32 AX = FMath::Clamp((X * AW) / BW, 0, AW - 1);
+				if (AlphaPx[static_cast<int64>(AY) * AW + AX] < 2000)
+				{
+					const FColor& C = Pixels[static_cast<int64>(Y) * BW + X];
+					TransparentLumaSum += (static_cast<int64>(C.R) + C.G + C.B) / 3;
+					++TransparentCount;
+				}
+			}
+		}
+		if (TransparentCount == 0)
+		{
+			return false;
+		}
+		const int64 MeanTransparentLuma = TransparentLumaSum / TransparentCount;
+		if (MeanTransparentLuma >= 8 && MeanTransparentLuma <= 210)
+		{
+			return false;
+		}
+
+		TArray<int32> NearestSeed;
+		NearestSeed.Init(-1, static_cast<int32>(NumPx));
+
+		int64 SeedCount = 0;
+		for (int32 Y = 0; Y < BH; ++Y)
+		{
+			const int32 AY = FMath::Clamp((Y * AH) / BH, 0, AH - 1);
+			for (int32 X = 0; X < BW; ++X)
+			{
+				const int32 AX = FMath::Clamp((X * AW) / BW, 0, AW - 1);
+				const uint16 A = AlphaPx[static_cast<int64>(AY) * AW + AX];
+				const int32 Idx = Y * BW + X;
+				const FColor& C = Pixels[Idx];
+				const int32 Luma = (static_cast<int32>(C.R) + C.G + C.B) / 3;
+				// Seed strictly from clean interior foliage texels (`Alpha >= 0.72`) free of JPEG black/white border bleed
+				if (A >= 47185 && Luma >= 10 && Luma <= 215)
+				{
+					NearestSeed[Idx] = Idx;
+					++SeedCount;
+				}
+			}
+		}
+
+		if (SeedCount < 64)
+		{
+			for (int32 Y = 0; Y < BH; ++Y)
+			{
+				const int32 AY = FMath::Clamp((Y * AH) / BH, 0, AH - 1);
+				for (int32 X = 0; X < BW; ++X)
+				{
+					const int32 AX = FMath::Clamp((X * AW) / BW, 0, AW - 1);
+					if (AlphaPx[static_cast<int64>(AY) * AW + AX] >= 34000)
+					{
+						const int32 Idx = Y * BW + X;
+						NearestSeed[Idx] = Idx;
+						++SeedCount;
+					}
+				}
+			}
+		}
+		if (SeedCount == 0)
+		{
+			return false;
+		}
+
+		TArray<int32> NextSeed;
+		NextSeed.SetNumUninitialized(static_cast<int32>(NumPx));
+
+		const int32 MaxDim = FMath::Max(BW, BH);
+		const int32 JfaSteps[] = { 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1, 1 };
+		for (int32 Step : JfaSteps)
+		{
+			if (Step >= MaxDim)
+			{
+				continue;
+			}
+			ParallelFor(BH, [&](int32 Y)
+			{
+				const int32 RowOffset = Y * BW;
+				for (int32 X = 0; X < BW; ++X)
+				{
+					const int32 CurIdx = RowOffset + X;
+					int32 Best = NearestSeed[CurIdx];
+					if (Best == CurIdx)
+					{
+						NextSeed[CurIdx] = Best;
+						continue;
+					}
+					int64 BestDistSq = MAX_int64;
+					if (Best >= 0)
+					{
+						const int64 DX = X - (Best % BW);
+						const int64 DY = Y - (Best / BW);
+						BestDistSq = DX * DX + DY * DY;
+					}
+					for (int32 OY = -1; OY <= 1; ++OY)
+					{
+						const int32 NY = Y + OY * Step;
+						if (NY < 0 || NY >= BH)
+						{
+							continue;
+						}
+						const int32 NRow = NY * BW;
+						for (int32 OX = -1; OX <= 1; ++OX)
+						{
+							if (OX == 0 && OY == 0)
+							{
+								continue;
+							}
+							const int32 NX = X + OX * Step;
+							if (NX < 0 || NX >= BW)
+							{
+								continue;
+							}
+							const int32 Cand = NearestSeed[NRow + NX];
+							if (Cand >= 0)
+							{
+								const int64 DX = X - (Cand % BW);
+								const int64 DY = Y - (Cand / BW);
+								const int64 D2 = DX * DX + DY * DY;
+								if (D2 < BestDistSq)
+								{
+									BestDistSq = D2;
+									Best = Cand;
+								}
+							}
+						}
+					}
+					NextSeed[CurIdx] = Best;
+				}
+			});
+			Swap(NearestSeed, NextSeed);
+		}
+
+		// Copy snapshot of original seed colors so parallel write-back is race-free
+		TArray<FColor> OrigPixels;
+		OrigPixels.SetNumUninitialized(static_cast<int32>(NumPx));
+		FMemory::Memcpy(OrigPixels.GetData(), Pixels.GetData(), NumPx * sizeof(FColor));
+
+		ParallelFor(BH, [&](int32 Y)
+		{
+			const int32 RowOffset = Y * BW;
+			for (int32 X = 0; X < BW; ++X)
+			{
+				const int32 Idx = RowOffset + X;
+				const int32 Seed = NearestSeed[Idx];
+				if (Seed >= 0 && Seed != Idx)
+				{
+					FColor Filled = OrigPixels[Seed];
+					Filled.A = 255;
+					Pixels[Idx] = Filled;
+				}
+				else
+				{
+					Pixels[Idx].A = 255;
+				}
+			}
+		});
+
+		BaseColorTex->Modify();
+		BaseColorTex->Source.Init(BW, BH, 1, 1, TSF_BGRA8, reinterpret_cast<const uint8*>(Pixels.GetData()));
+		UTerraEditorPipelineLibrary::ApplyLosslessTextureSettings(BaseColorTex, true, false, false, false);
+		UE_LOG(LogTerraEditorPipeline, Display, TEXT("4K JFA UV Color-Dilated foliage albedo: %s (%dx%d, %lld clean leaf seeds)"),
+			*BaseColorTex->GetName(), BW, BH, SeedCount);
+		return true;
+	}
+
 	struct FLocalManifestSpecimen
 	{
 		FString SpecimenId;
@@ -414,6 +642,7 @@ namespace TerraEditorInternal
 		FString HostilityClass = TEXT("PASSIVE");
 		FString EurekaTag;
 		double TargetExtentMeters = 0.1;
+		FString PolyHavenId;
 		FString ImportedAssetPath;
 		FString ImportedHeight16AssetPath;
 	};
@@ -477,6 +706,12 @@ namespace TerraEditorInternal
 			{
 				(*GameplayObj)->TryGetStringField(TEXT("hostilityClass"), Item.HostilityClass);
 				(*GameplayObj)->TryGetStringField(TEXT("eurekaInteractionTag"), Item.EurekaTag);
+			}
+
+			const TSharedPtr<FJsonObject>* ProvObj = nullptr;
+			if (Obj->TryGetObjectField(TEXT("provenance"), ProvObj) && ProvObj && (*ProvObj).IsValid())
+			{
+				(*ProvObj)->TryGetStringField(TEXT("assetId"), Item.PolyHavenId);
 			}
 
 			const TSharedPtr<FJsonObject>* OutObj = nullptr;
@@ -683,13 +918,13 @@ namespace TerraEditorInternal
 
 		const FVector LocalOrigin(0.0, 0.0, TerraConstants::PlanetRadiusCm);
 
-		const int32 NX = bIsSandboxDeck ? 64 : 160;
-		const int32 NY = bIsSandboxDeck ? 64 : 220;
+		const int32 NX = bIsSandboxDeck ? 80 : 256;
+		const int32 NY = bIsSandboxDeck ? 80 : 352;
 		const double MinX = bIsSandboxDeck ? -1400.0 : -3200.0;
 		const double MaxX = bIsSandboxDeck ? 1400.0 : 3200.0;
 		const double MinY = bIsSandboxDeck ? -1400.0 : -2000.0;
 		const double MaxY = bIsSandboxDeck ? 1400.0 : 4400.0;
-		const double TilingCm = 220.0; // Crisp 2.2m photogrammetry texture tiling
+		const double TilingCm = 180.0; // Crisp 1.8m 4K PBR surface tiling (~0.44 mm/texel + 16-bit Nanite displacement!)
 
 		TArray<FVertexID> GridVerts;
 		TArray<FVector2D> GridUVs;
@@ -763,8 +998,8 @@ namespace TerraEditorInternal
 				const double VFrac = static_cast<double>(iy) / RY;
 				const double YCm = FMath::Lerp(920.0, 2140.0, VFrac);
 				const double CaveCenterX = EvaluateKarstCaveCenterXCm(YCm);
-				// Lower stone arch brows at North entrance & South spring exit while keeping ~3.3m dome inside grotto
-				const double PortalLipDrop = 95.0 * FMath::Pow(FMath::Abs(VFrac * 2.0 - 1.0), 4.0);
+				// Lower stone arch brows at North entrance & South spring exit to completely block exterior sky glare from deep grotto
+				const double PortalLipDrop = 210.0 * FMath::Pow(FMath::Abs(VFrac * 2.0 - 1.0), 3.0);
 
 				for (int32 ix = 0; ix <= RX; ++ix)
 				{
@@ -776,8 +1011,8 @@ namespace TerraEditorInternal
 
 					// Outer mossy karst ridge over the cavern (+45..+175 cm)
 					const double OuterAlt = 25.0 + SafeArchCos * 145.0 + RockNoise * 0.45;
-					// Inner karst dome: -185 cm at apex, curving cleanly down to -545 cm at sidewalls (watertight rock seal!)
-					const double InnerAlt = FMath::Lerp(-545.0, -185.0 - PortalLipDrop, FMath::Pow(SafeArchCos, 0.58)) + RockNoise;
+					// Inner karst dome: -185 cm at apex, curving cleanly down to -595 cm at sidewalls (100% watertight rock seal around S-bend!)
+					const double InnerAlt = FMath::Lerp(-595.0, -185.0 - PortalLipDrop, FMath::Pow(SafeArchCos, 0.58)) + RockNoise;
 
 					const int32 Flat = iy * (RX + 1) + ix;
 					TopRoofV[Flat] = Builder.AppendVertex(CrustPositionOn10KmSphere(XCm, YCm, OuterAlt) - LocalOrigin);
@@ -852,7 +1087,10 @@ namespace TerraEditorInternal
 
 		FMeshNaniteSettings Nanite = Mesh->GetNaniteSettings();
 		Nanite.bEnabled = true;
+		Nanite.TargetMinimumResidencyInKB = MAX_uint32;
 		Nanite.KeepPercentTriangles = 1.0f;
+		Nanite.FallbackTarget = ENaniteFallbackTarget::PercentTriangles;
+		Nanite.FallbackPercentTriangles = 1.0f;
 		Nanite.FallbackRelativeError = 0.0f;
 		Mesh->SetNaniteSettings(Nanite);
 
@@ -992,6 +1230,15 @@ int32 UTerraEditorPipelineLibrary::BuildAllMasterSubstrateMaterialsAndInstances(
 		false,
 		true);
 
+	UTexture2D* DefAlphaSolidNonVT = CreateOrLoadDefaultTexture(
+		TEXT("/Game/TerraScale/Materials/Defaults/T_Terra_DefaultAlphaSolid_Linear"),
+		TEXT("T_Terra_DefaultAlphaSolid_Linear"),
+		FColor(255, 255, 255, 255),
+		false,
+		TC_Masks,
+		false,
+		false);
+
 	TMap<FString, UMaterial*> MasterMaterials;
 
 	// 1. MM_Terra_LithicDisp
@@ -1103,56 +1350,88 @@ int32 UTerraEditorPipelineLibrary::BuildAllMasterSubstrateMaterialsAndInstances(
 		MasterMaterials.Add(TEXT("MM_Terra_CalciteCrystal"), Mat);
 	}
 
-	// 3. MM_Terra_BotanicalSSS (Alpha-Cutout Masked Nanite Foliage with Chlorophyll Wrap-SSS & Dew Film)
+	// 3. MM_Terra_BotanicalSSS (True 4K Non-VT Alpha-Cutout Masked Nanite Foliage with JFA UV-Dilated Albedo, Wrap-SSS & Dew Film)
 	{
 		UMaterial* Mat = CreateOrResetMaterialAsset(TEXT("/Game/TerraScale/Materials/MM_Terra_BotanicalSSS"), TEXT("MM_Terra_BotanicalSSS"));
 		Mat->BlendMode = BLEND_Masked;
-		Mat->OpacityMaskClipValue = 0.33f;
+		Mat->OpacityMaskClipValue = 0.50f;
 		Mat->TwoSided = true;
 
+		auto* AlphaTex = AddTexParam(Mat, TEXT("AlphaCutoutMap"), DefAlphaSolidNonVT, -980, -580);
+
 		auto* BaseTex = AddTexParam(Mat, TEXT("BaseColorMap"), DefWhiteVT, -980, -320);
-		auto* Tint = AddVecParam(Mat, TEXT("AlbedoTint"), FLinearColor(0.95f, 1.0f, 0.92f, 1.0f), -980, -80);
-		auto* AlbedoMul = AddExpr<UMaterialExpressionMultiply>(Mat, -700, -240);
+		auto* Tint = AddVecParam(Mat, TEXT("AlbedoTint"), FLinearColor(1.0f, 1.0f, 1.0f, 1.0f), -980, -80);
+		auto* AlbedoMul = AddExpr<UMaterialExpressionMultiply>(Mat, -680, -240);
 		AlbedoMul->A.Connect(0, BaseTex);
 		AlbedoMul->B.Connect(0, Tint);
 
 		auto* NormalTex = AddTexParam(Mat, TEXT("NormalMap"), DefNormalVT, -980, 160);
 		auto* OrmTex = AddTexParam(Mat, TEXT("ORMMap"), DefOrmVT, -980, 420);
-		auto* ChlorophyllMFP = AddVecParam(Mat, TEXT("ChlorophyllSSSMFPCm"), FLinearColor(0.32f, 0.88f, 0.16f, 1.0f), -700, 120);
 
-		auto* LeafBaseSlab = AddExpr<UMaterialExpressionSubstrateSlabBSDF>(Mat, -420, -180);
+		// UE 5.9 Substrate `MSS_TwoSidedWrap` normalizes SSSMFP against default 0.01 cm leaf thickness (`Substrate.ush:1659`).
+		// Use `UMaterialExpressionSubstrateTransmittanceToMFP` driven by `AlbedoMul * ChlorophyllTransmittanceGain` so backlit leaves,
+		// pine needles, ferns & haircap moss transmit rich chlorophyll emerald light (15~28%) instead of 98% blown-out white!
+		auto* ChlorophyllTransGain = AddVecParam(
+			Mat, TEXT("ChlorophyllTransmittanceGain"), FLinearColor(0.28f, 0.46f, 0.12f, 1.0f), -980, 620);
+		auto* LeafTransColor = AddExpr<UMaterialExpressionMultiply>(Mat, -740, 560);
+		LeafTransColor->A.Connect(0, AlbedoMul);
+		LeafTransColor->B.Connect(0, ChlorophyllTransGain);
+		auto* LeafThicknessCm = AddScalarParam(Mat, TEXT("LeafLaminaThicknessCm"), 0.01f, -740, 680);
+		auto* LeafTransToMFP = AddExpr<UMaterialExpressionSubstrateTransmittanceToMFP>(Mat, -580, 580);
+		LeafTransToMFP->TransmittanceColor.Connect(0, LeafTransColor);
+		LeafTransToMFP->Thickness.Connect(0, LeafThicknessCm);
+
+		auto* LeafBaseSlab = AddExpr<UMaterialExpressionSubstrateSlabBSDF>(Mat, -380, -180);
 		LeafBaseSlab->SubSurfaceType = MSS_TwoSidedWrap;
 		LeafBaseSlab->DiffuseAlbedo.Connect(0, AlbedoMul);
 		LeafBaseSlab->Roughness.Connect(2, OrmTex);
 		LeafBaseSlab->Normal.Connect(0, NormalTex);
-		LeafBaseSlab->SSSMFP.Connect(0, ChlorophyllMFP);
+		LeafBaseSlab->SSSMFP.Connect(0, LeafTransToMFP);
 
-		auto* ZeroDiffuse = AddExpr<UMaterialExpressionConstant3Vector>(Mat, -700, -480);
+		auto* ZeroDiffuse = AddExpr<UMaterialExpressionConstant3Vector>(Mat, -740, -480);
 		ZeroDiffuse->Constant = FLinearColor(0.0f, 0.0f, 0.0f, 1.0f);
-		auto* WaterF0 = AddScalarParam(Mat, TEXT("WaterFilmF0"), 0.02006f, -700, -380);
-		auto* WaterRough = AddScalarParam(Mat, TEXT("WaterFilmRoughness"), 0.045f, -700, 320);
-		auto* WaterMFP = AddVecParam(Mat, TEXT("WaterFilmMFPCm"), FLinearColor(12.0f, 14.0f, 15.0f, 1.0f), -700, 480);
+		auto* WaterF0 = AddScalarParam(Mat, TEXT("WaterFilmF0"), 0.02006f, -740, -380);
+		auto* WaterRough = AddScalarParam(Mat, TEXT("WaterFilmRoughness"), 0.12f, -740, 320);
+		auto* WaterTransColor = AddVecParam(Mat, TEXT("WaterFilmTransmittance"), FLinearColor(0.96f, 0.99f, 0.98f, 1.0f), -740, 440);
+		auto* DewThicknessCm = AddScalarParam(Mat, TEXT("WaterFilmThicknessCm"), 0.008f, -580, 420);
+		auto* DewTransToMFP = AddExpr<UMaterialExpressionSubstrateTransmittanceToMFP>(Mat, -580, 320);
+		DewTransToMFP->TransmittanceColor.Connect(0, WaterTransColor);
+		DewTransToMFP->Thickness.Connect(0, DewThicknessCm);
 
-		auto* DewTopSlab = AddExpr<UMaterialExpressionSubstrateSlabBSDF>(Mat, -420, -480);
+		auto* DewTopSlab = AddExpr<UMaterialExpressionSubstrateSlabBSDF>(Mat, -380, -480);
 		DewTopSlab->SubSurfaceType = MSS_SimpleVolume;
 		DewTopSlab->DiffuseAlbedo.Connect(0, ZeroDiffuse);
 		DewTopSlab->F0.Connect(0, WaterF0);
 		DewTopSlab->Roughness.Connect(0, WaterRough);
 		DewTopSlab->Normal.Connect(0, NormalTex);
-		DewTopSlab->SSSMFP.Connect(0, WaterMFP);
+		DewTopSlab->SSSMFP.Connect(0, DewTransToMFP);
 
-		auto* DewThicknessCm = AddScalarParam(Mat, TEXT("WaterFilmThicknessCm"), 0.008f, -420, 140);
 		auto* LayeredCine = AddExpr<UMaterialExpressionSubstrateVerticalLayering>(Mat, -120, -240);
+		// Enable Parameter Blending (`SubstrateTranslatorCommon.cpp:822`) so masked foliage preserves `SINGLE_OPTLEGACYMODE_TWO_SIDED_SSSWRAP`
+		// and NEVER triggers screen-space OpaqueRoughRefraction sky bleed through opaque leaves & moss!
+		LayeredCine->bUseParameterBlending = true;
 		LayeredCine->Top.Connect(0, DewTopSlab);
 		LayeredCine->Base.Connect(0, LeafBaseSlab);
 		LayeredCine->Thickness.Connect(0, DewThicknessCm);
 
-		auto* QSwitch = AddExpr<UMaterialExpressionQualitySwitch>(Mat, 140, -100);
+		auto* QSwitch = AddExpr<UMaterialExpressionQualitySwitch>(Mat, 120, -100);
 		QSwitch->Default.Connect(0, LayeredCine);
 		QSwitch->Inputs[EMaterialQualityLevel::Epic].Connect(0, LayeredCine);
 		QSwitch->Inputs[EMaterialQualityLevel::High].Connect(0, LayeredCine);
 		QSwitch->Inputs[EMaterialQualityLevel::Medium].Connect(0, LeafBaseSlab);
 		QSwitch->Inputs[EMaterialQualityLevel::Low].Connect(0, LeafBaseSlab);
+
+		// Non-VT 4K Linear PNG Alpha Cutout Mask (Default 1.0x crisp close-up cutout; distant canopy trees override AlphaCoverageBoost=1.25)
+		auto* AlphaBoost = AddScalarParam(Mat, TEXT("AlphaCoverageBoost"), 1.0f, -380, -720);
+		auto* BoostedAlpha = AddExpr<UMaterialExpressionMultiply>(Mat, -120, -620);
+		BoostedAlpha->A.Connect(1, AlphaTex); // Pin 1 = Red channel of linear TC_Masks 4K Alpha PNG
+		BoostedAlpha->B.Connect(0, AlphaBoost);
+		auto* SatAlpha = AddExpr<UMaterialExpressionSaturate>(Mat, 100, -620);
+		SatAlpha->Input.Connect(0, BoostedAlpha);
+
+		auto* CoverageNode = AddExpr<UMaterialExpressionSubstrateWeight>(Mat, 340, -140);
+		CoverageNode->A.Connect(0, QSwitch);
+		CoverageNode->Weight.Connect(0, SatAlpha);
 
 		auto* TimeNode = AddExpr<UMaterialExpressionTime>(Mat, -700, 740);
 		auto* SineNode = AddExpr<UMaterialExpressionSine>(Mat, -520, 740);
@@ -1162,37 +1441,9 @@ int32 UTerraEditorPipelineLibrary::BuildAllMasterSubstrateMaterialsAndInstances(
 		WpoMul->A.Connect(0, SineNode);
 		WpoMul->B.Connect(0, WindVec);
 
-		// Gamma-invariant Chlorophyll Chroma Cutout: clips neutral white/gray UV card backgrounds (G - B ~= 0) while preserving 100% of green/olive leaves!
-		auto* CutoutStrength = AddScalarParam(Mat, TEXT("CutoutMaskStrength"), 0.0f, -980, -520);
-		auto* NegOneConst = AddExpr<UMaterialExpressionConstant>(Mat, -980, -600);
-		NegOneConst->R = -1.0f;
-		auto* NegBlue = AddExpr<UMaterialExpressionMultiply>(Mat, -780, -580);
-		NegBlue->A.Connect(3, BaseTex);
-		NegBlue->B.Connect(0, NegOneConst);
-		auto* GreenMinusBlue = AddExpr<UMaterialExpressionAdd>(Mat, -600, -560);
-		GreenMinusBlue->A.Connect(2, BaseTex); // Green - Blue == 0 on neutral white/gray card, >= 0.04 on real leaves!
-		GreenMinusBlue->B.Connect(0, NegBlue);
-		auto* ChromaGain = AddExpr<UMaterialExpressionConstant>(Mat, -600, -640);
-		ChromaGain->R = 11.0f; // 0.033 linear green excess -> 0.36 >= 0.33 OpacityMaskClipValue
-		auto* ChromaMask = AddExpr<UMaterialExpressionMultiply>(Mat, -420, -600);
-		ChromaMask->A.Connect(0, GreenMinusBlue);
-		ChromaMask->B.Connect(0, ChromaGain);
-
-		auto* OneConst = AddExpr<UMaterialExpressionConstant>(Mat, -420, -480);
-		OneConst->R = 1.0f;
-		auto* MaskLerp = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -220, -540);
-		MaskLerp->A.Connect(0, OneConst);
-		MaskLerp->B.Connect(0, ChromaMask);
-		MaskLerp->Alpha.Connect(0, CutoutStrength);
-
-		auto* FinalMask = AddExpr<UMaterialExpressionMultiply>(Mat, -40, -540);
-		FinalMask->A.Connect(4, BaseTex);
-		FinalMask->B.Connect(0, MaskLerp);
-
-		// HLSLMaterialTranslator.cpp:1547 always evaluates root MP_OpacityMask for BLEND_Masked even under Substrate!
 		UMaterialEditorOnlyData* Ed = Mat->GetEditorOnlyData();
-		Ed->FrontMaterial.Connect(0, QSwitch);
-		Ed->OpacityMask.Connect(0, FinalMask);
+		Ed->FrontMaterial.Connect(0, CoverageNode);
+		Ed->OpacityMask.Connect(0, SatAlpha);
 		Ed->WorldPositionOffset.Connect(0, WpoMul);
 		Ed->AmbientOcclusion.Connect(1, OrmTex);
 
@@ -1358,79 +1609,187 @@ int32 UTerraEditorPipelineLibrary::BuildAllMasterSubstrateMaterialsAndInstances(
 		MasterMaterials.Add(TEXT("MM_Terra_WaterDroplet"), Mat);
 	}
 
-	// 7. MM_Terra_SphericalBiomeCrust (Multi-Scale Dual-Frequency Photogrammetry Ground Crust — Zero UV Atlas Padding Stripes!)
+	// 7. MM_Terra_SphericalBiomeCrust (Tri-Biome 4K Seamless PBR Ground Surfaces + 16-bit Nanite Terrain Tessellation)
 	{
-		UTexture2D* RealRockDiff = Cast<UTexture2D>(UEditorAssetLibrary::LoadAsset(TEXT("/Game/TerraScale/Specimens/MINERAL_ROCK/RK_01_SP_ROCK_RK01_BASALT_BOULDER/boulder_01_diff_1k")));
-		UTexture2D* RealRockNorm = Cast<UTexture2D>(UEditorAssetLibrary::LoadAsset(TEXT("/Game/TerraScale/Specimens/MINERAL_ROCK/RK_01_SP_ROCK_RK01_BASALT_BOULDER/boulder_01_nor_gl_1k")));
+		auto LoadSurface4KTex = [&](const TCHAR* AssetPath, UTexture2D* Fallback, bool bSvt, bool bNorm, bool bMask, bool bH16) -> UTexture2D*
+		{
+			if (UEditorAssetLibrary::DoesAssetExist(AssetPath))
+			{
+				if (UTexture2D* Loaded = Cast<UTexture2D>(UEditorAssetLibrary::LoadAsset(AssetPath)))
+				{
+					ApplyLosslessTextureSettings(Loaded, bSvt, bNorm, bMask, bH16);
+					return Loaded;
+				}
+			}
+			return Fallback;
+		};
+
+		// Dedicated 4K Seamless Photogrammetry Ground Surfaces pulled into /Game/TerraScale/Specimens/Surfaces4K/
+		UTexture2D* ForestDiff = LoadSurface4KTex(TEXT("/Game/TerraScale/Specimens/Surfaces4K/ForrestGround01/forrest_ground_01_diff_4k"), DefWhiteVT, true, false, false, false);
+		UTexture2D* ForestNorm = LoadSurface4KTex(TEXT("/Game/TerraScale/Specimens/Surfaces4K/ForrestGround01/forrest_ground_01_nor_dx_4k"), DefNormalVT, true, true, false, false);
+		UTexture2D* ForestArm  = LoadSurface4KTex(TEXT("/Game/TerraScale/Specimens/Surfaces4K/ForrestGround01/forrest_ground_01_arm_4k"), DefOrmVT, true, false, true, false);
+		UTexture2D* ForestDisp = LoadSurface4KTex(TEXT("/Game/TerraScale/Specimens/Surfaces4K/ForrestGround01/forrest_ground_01_disp_4k_16bit"), DefHeight16, false, false, false, true);
+
+		UTexture2D* KarstDiff  = LoadSurface4KTex(TEXT("/Game/TerraScale/Specimens/Surfaces4K/MossyRock/mossy_rock_diff_4k"), DefWhiteVT, true, false, false, false);
+		UTexture2D* KarstNorm  = LoadSurface4KTex(TEXT("/Game/TerraScale/Specimens/Surfaces4K/MossyRock/mossy_rock_nor_dx_4k"), DefNormalVT, true, true, false, false);
+		UTexture2D* KarstArm   = LoadSurface4KTex(TEXT("/Game/TerraScale/Specimens/Surfaces4K/MossyRock/mossy_rock_arm_4k"), DefOrmVT, true, false, true, false);
+		UTexture2D* KarstDisp  = LoadSurface4KTex(TEXT("/Game/TerraScale/Specimens/Surfaces4K/MossyRock/mossy_rock_disp_4k_16bit"), DefHeight16, false, false, false, true);
+
+		UTexture2D* WetDiff    = LoadSurface4KTex(TEXT("/Game/TerraScale/Specimens/Surfaces4K/BrownMudLeaves01/brown_mud_leaves_01_diff_4k"), DefWhiteVT, true, false, false, false);
+		UTexture2D* WetNorm    = LoadSurface4KTex(TEXT("/Game/TerraScale/Specimens/Surfaces4K/BrownMudLeaves01/brown_mud_leaves_01_nor_dx_4k"), DefNormalVT, true, true, false, false);
+		UTexture2D* WetArm     = LoadSurface4KTex(TEXT("/Game/TerraScale/Specimens/Surfaces4K/BrownMudLeaves01/brown_mud_leaves_01_arm_4k"), DefOrmVT, true, false, true, false);
+		UTexture2D* WetDisp    = LoadSurface4KTex(TEXT("/Game/TerraScale/Specimens/Surfaces4K/BrownMudLeaves01/brown_mud_leaves_01_disp_4k_16bit"), DefHeight16, false, false, false, true);
 
 		UMaterial* Mat = CreateOrResetMaterialAsset(TEXT("/Game/TerraScale/Materials/MM_Terra_SphericalBiomeCrust"), TEXT("MM_Terra_SphericalBiomeCrust"));
 		Mat->TwoSided = true;
+		Mat->bEnableTessellation = true;
+		Mat->DisplacementScaling.Magnitude = 4.2f; // 4.2 cm true 16-bit 3D Nanite ground micro-relief (roots, needles, moss, pebbles)
+		Mat->DisplacementScaling.Center = 0.5f;
 
-		auto* MacroUV = AddExpr<UMaterialExpressionTextureCoordinate>(Mat, -1240, -340);
-		MacroUV->UTiling = 0.31f;
-		MacroUV->VTiling = 0.31f;
-		auto* MicroUV = AddExpr<UMaterialExpressionTextureCoordinate>(Mat, -1240, -120);
-		MicroUV->UTiling = 1.65f;
-		MicroUV->VTiling = 1.65f;
+		auto* DetailUV = AddExpr<UMaterialExpressionTextureCoordinate>(Mat, -1380, -320);
+		DetailUV->UTiling = 1.0f;
+		DetailUV->VTiling = 1.0f;
+		auto* MacroUV = AddExpr<UMaterialExpressionTextureCoordinate>(Mat, -1380, -140);
+		MacroUV->UTiling = 0.23f;
+		MacroUV->VTiling = 0.23f;
 
-		auto* MacroTex = AddTexParam(Mat, TEXT("MacroGrainAlbedo"), RealRockDiff ? RealRockDiff : DefWhiteVT, -980, -380);
-		MacroTex->Coordinates.Connect(0, MacroUV);
-		auto* MicroTex = AddTexParam(Mat, TEXT("MicroGrainAlbedo"), RealRockDiff ? RealRockDiff : DefWhiteVT, -980, -140);
-		MicroTex->Coordinates.Connect(0, MicroUV);
+		auto* VtxCol = AddExpr<UMaterialExpressionVertexColor>(Mat, -1380, 120);
 
-		auto* DualGrain = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -740, -260);
-		DualGrain->A.Connect(0, MacroTex);
-		DualGrain->B.Connect(0, MicroTex);
-		DualGrain->ConstAlpha = 0.45f;
+		// 1) Albedo Tri-Biome 4K Blend (with rich damp woodland humus balance on Forest floor)
+		auto* ForestDiffDetail = AddTexParam(Mat, TEXT("ForestGroundAlbedo4K"), ForestDiff, -1100, -480);
+		ForestDiffDetail->Coordinates.Connect(0, DetailUV);
+		auto* ForestDiffMacro = AddTexParam(Mat, TEXT("ForestGroundMacro4K"), KarstDiff, -1100, -260);
+		ForestDiffMacro->Coordinates.Connect(0, MacroUV);
+		auto* ForestRawBlend = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -860, -380);
+		ForestRawBlend->A.Connect(0, ForestDiffDetail);
+		ForestRawBlend->B.Connect(0, ForestDiffMacro);
+		ForestRawBlend->ConstAlpha = 0.28f;
+		auto* DampHumusTint = AddVecParam(Mat, TEXT("DampForestHumusTint"), FLinearColor(0.25f, 0.37f, 0.20f, 1.0f), -860, -220);
+		auto* ForestAlbedo = AddExpr<UMaterialExpressionMultiply>(Mat, -680, -340);
+		ForestAlbedo->A.Connect(0, ForestRawBlend);
+		ForestAlbedo->B.Connect(0, DampHumusTint);
 
-		auto* VtxCol = AddExpr<UMaterialExpressionVertexColor>(Mat, -980, 180);
-		auto* ForestMossTint = AddVecParam(Mat, TEXT("ForestMossTint"), FLinearColor(0.22f, 0.44f, 0.14f, 1.0f), -740, 20);
-		auto* KarstRockTint = AddVecParam(Mat, TEXT("KarstRockTint"), FLinearColor(0.38f, 0.43f, 0.46f, 1.0f), -740, 200);
-		auto* WetlandBedTint = AddVecParam(Mat, TEXT("WetlandBedTint"), FLinearColor(0.18f, 0.32f, 0.16f, 1.0f), -740, 380);
+		auto* KarstAlbedo = AddTexParam(Mat, TEXT("KarstRockAlbedo4K"), KarstDiff, -1100, -40);
+		KarstAlbedo->Coordinates.Connect(0, DetailUV);
+		auto* WetAlbedo = AddTexParam(Mat, TEXT("WetlandMudAlbedo4K"), WetDiff, -1100, 180);
+		WetAlbedo->Coordinates.Connect(0, DetailUV);
 
-		auto* LerpTintKarst = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -460, 120);
-		LerpTintKarst->A.Connect(0, ForestMossTint);
-		LerpTintKarst->B.Connect(0, KarstRockTint);
-		LerpTintKarst->Alpha.Connect(2, VtxCol); // Green = Karst Limestone weight
+		auto* AlbedoFK = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -540, -180);
+		AlbedoFK->A.Connect(0, ForestAlbedo);
+		AlbedoFK->B.Connect(0, KarstAlbedo);
+		AlbedoFK->Alpha.Connect(2, VtxCol); // Green = Karst Limestone
 
-		auto* LerpTintWet = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -240, 220);
-		LerpTintWet->A.Connect(0, LerpTintKarst);
-		LerpTintWet->B.Connect(0, WetlandBedTint);
-		LerpTintWet->Alpha.Connect(3, VtxCol); // Blue = Wetland Silt/Moss weight
+		auto* FinalAlbedo = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -280, -80);
+		FinalAlbedo->A.Connect(0, AlbedoFK);
+		FinalAlbedo->B.Connect(0, WetAlbedo);
+		FinalAlbedo->Alpha.Connect(3, VtxCol); // Blue = Wetland Mud & Leaves
 
-		auto* FinalAlbedo = AddExpr<UMaterialExpressionMultiply>(Mat, -40, -60);
-		FinalAlbedo->A.Connect(0, DualGrain);
-		FinalAlbedo->B.Connect(0, LerpTintWet);
+		// 2) DirectX 4K Normal Tri-Biome Blend
+		auto* ForestNormNode = AddTexParam(Mat, TEXT("ForestGroundNormal4K"), ForestNorm, -1100, 420);
+		ForestNormNode->Coordinates.Connect(0, DetailUV);
+		auto* KarstNormNode = AddTexParam(Mat, TEXT("KarstRockNormal4K"), KarstNorm, -1100, 620);
+		KarstNormNode->Coordinates.Connect(0, DetailUV);
+		auto* WetNormNode = AddTexParam(Mat, TEXT("WetlandMudNormal4K"), WetNorm, -1100, 820);
+		WetNormNode->Coordinates.Connect(0, DetailUV);
 
-		auto* MacroNorm = AddTexParam(Mat, TEXT("MacroGrainNormal"), RealRockNorm ? RealRockNorm : DefNormalVT, -740, 620);
-		MacroNorm->Coordinates.Connect(0, MacroUV);
-		auto* MicroNorm = AddTexParam(Mat, TEXT("MicroGrainNormal"), RealRockNorm ? RealRockNorm : DefNormalVT, -740, 840);
-		MicroNorm->Coordinates.Connect(0, MicroUV);
-		auto* BlendNorm = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -360, 720);
-		BlendNorm->A.Connect(0, MacroNorm);
-		BlendNorm->B.Connect(0, MicroNorm);
-		BlendNorm->ConstAlpha = 0.55f;
+		auto* NormFK = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -540, 520);
+		NormFK->A.Connect(0, ForestNormNode);
+		NormFK->B.Connect(0, KarstNormNode);
+		NormFK->Alpha.Connect(2, VtxCol);
 
-		auto* RoughMoss = AddScalarParam(Mat, TEXT("MossRoughness"), 0.86f, -520, 480);
-		auto* RoughWet = AddScalarParam(Mat, TEXT("WetRockRoughness"), 0.32f, -520, 560);
-		auto* BlendRough = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -240, 480);
-		BlendRough->A.Connect(0, RoughMoss);
-		BlendRough->B.Connect(0, RoughWet);
-		BlendRough->Alpha.Connect(2, VtxCol);
+		auto* FinalNorm = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -280, 640);
+		FinalNorm->A.Connect(0, NormFK);
+		FinalNorm->B.Connect(0, WetNormNode);
+		FinalNorm->Alpha.Connect(3, VtxCol);
 
-		auto* CrustSlab = AddExpr<UMaterialExpressionSubstrateSlabBSDF>(Mat, 140, 60);
-		CrustSlab->DiffuseAlbedo.Connect(0, FinalAlbedo);
-		CrustSlab->Roughness.Connect(0, BlendRough);
-		CrustSlab->Normal.Connect(0, BlendNorm);
+		// 3) 4K ARM (R=AO, G=Roughness) Tri-Biome Blend
+		auto* ForestArmNode = AddTexParam(Mat, TEXT("ForestGroundARM4K"), ForestArm, -1100, 1040);
+		ForestArmNode->Coordinates.Connect(0, DetailUV);
+		auto* KarstArmNode = AddTexParam(Mat, TEXT("KarstRockARM4K"), KarstArm, -1100, 1240);
+		KarstArmNode->Coordinates.Connect(0, DetailUV);
+		auto* WetArmNode = AddTexParam(Mat, TEXT("WetlandMudARM4K"), WetArm, -1100, 1440);
+		WetArmNode->Coordinates.Connect(0, DetailUV);
 
-		Mat->GetEditorOnlyData()->FrontMaterial.Connect(0, CrustSlab);
+		auto* RoughFK = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -540, 1120);
+		RoughFK->A.Connect(2, ForestArmNode);
+		RoughFK->B.Connect(2, KarstArmNode);
+		RoughFK->Alpha.Connect(2, VtxCol);
+
+		auto* FinalRough = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -280, 1220);
+		FinalRough->A.Connect(0, RoughFK);
+		FinalRough->B.Connect(2, WetArmNode);
+		FinalRough->Alpha.Connect(3, VtxCol);
+
+		auto* AoFK = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -540, 1340);
+		AoFK->A.Connect(1, ForestArmNode);
+		AoFK->B.Connect(1, KarstArmNode);
+		AoFK->Alpha.Connect(2, VtxCol);
+
+		auto* FinalAO = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -280, 1420);
+		FinalAO->A.Connect(0, AoFK);
+		FinalAO->B.Connect(1, WetArmNode);
+		FinalAO->Alpha.Connect(3, VtxCol);
+
+		// 4) 16-bit 4K Height Displacement Tri-Biome Blend (Nanite Tessellation)
+		auto* ForestDispNode = AddTexParam(Mat, TEXT("ForestGroundDisp16"), ForestDisp, -1100, 1660);
+		ForestDispNode->Coordinates.Connect(0, DetailUV);
+		auto* KarstDispNode = AddTexParam(Mat, TEXT("KarstRockDisp16"), KarstDisp, -1100, 1860);
+		KarstDispNode->Coordinates.Connect(0, DetailUV);
+		auto* WetDispNode = AddTexParam(Mat, TEXT("WetlandMudDisp16"), WetDisp, -1100, 2060);
+		WetDispNode->Coordinates.Connect(0, DetailUV);
+
+		auto* DispFK = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -540, 1760);
+		DispFK->A.Connect(1, ForestDispNode);
+		DispFK->B.Connect(1, KarstDispNode);
+		DispFK->Alpha.Connect(2, VtxCol);
+
+		auto* FinalDisp = AddExpr<UMaterialExpressionLinearInterpolate>(Mat, -280, 1880);
+		FinalDisp->A.Connect(0, DispFK);
+		FinalDisp->B.Connect(1, WetDispNode);
+		FinalDisp->Alpha.Connect(3, VtxCol);
+
+		auto* DewSheenRough = AddScalarParam(Mat, TEXT("DewMicroSheenRoughness"), 0.16f, -280, 220);
+		auto* DewSheenWeight = AddScalarParam(Mat, TEXT("DewMicroSheenWeight"), 0.18f, -280, 320);
+
+		auto* CineCrustSlab = AddExpr<UMaterialExpressionSubstrateSlabBSDF>(Mat, 80, -40);
+		CineCrustSlab->DiffuseAlbedo.Connect(0, FinalAlbedo);
+		CineCrustSlab->Roughness.Connect(0, FinalRough);
+		CineCrustSlab->Normal.Connect(0, FinalNorm);
+		CineCrustSlab->SecondRoughness.Connect(0, DewSheenRough);
+		CineCrustSlab->SecondRoughnessWeight.Connect(0, DewSheenWeight);
+
+		auto* DevCrustSlab = AddExpr<UMaterialExpressionSubstrateSlabBSDF>(Mat, 80, 280);
+		DevCrustSlab->DiffuseAlbedo.Connect(0, FinalAlbedo);
+		DevCrustSlab->Roughness.Connect(0, FinalRough);
+		DevCrustSlab->Normal.Connect(0, FinalNorm);
+
+		auto* CrustQSwitch = AddExpr<UMaterialExpressionQualitySwitch>(Mat, 360, 80);
+		CrustQSwitch->Default.Connect(0, CineCrustSlab);
+		CrustQSwitch->Inputs[EMaterialQualityLevel::Epic].Connect(0, CineCrustSlab);
+		CrustQSwitch->Inputs[EMaterialQualityLevel::High].Connect(0, CineCrustSlab);
+		CrustQSwitch->Inputs[EMaterialQualityLevel::Medium].Connect(0, DevCrustSlab);
+		CrustQSwitch->Inputs[EMaterialQualityLevel::Low].Connect(0, DevCrustSlab);
+
+		UMaterialEditorOnlyData* Ed = Mat->GetEditorOnlyData();
+		Ed->FrontMaterial.Connect(0, CrustQSwitch);
+		Ed->Displacement.Connect(0, FinalDisp);
+		Ed->AmbientOcclusion.Connect(0, FinalAO);
+
 		FinalizeAndSaveMaterial(Mat);
 		MasterMaterials.Add(TEXT("MM_Terra_SphericalBiomeCrust"), Mat);
 	}
 
-	// Build and bind Material Instances (`MI_<Code>_<SpecimenId>`) for all 17 imported specimens
+	// Build and bind Multi-Slot 4K-Prioritized Material Instances (`MI_<Code>_*`) for all imported specimens
 	int32 BuiltCount = MasterMaterials.Num();
 	const TArray<FLocalManifestSpecimen> Specimens = LoadImportedManifestSpecimens();
+
+	enum class ETexChannelRole : uint8 { Diffuse, Normal, ORM, Alpha, Height16 };
+	struct FClassifiedTex
+	{
+		UTexture2D* Tex = nullptr;
+		FString LowerName;
+		ETexChannelRole Role = ETexChannelRole::Diffuse;
+	};
 
 	for (const FLocalManifestSpecimen& Spec : Specimens)
 	{
@@ -1445,184 +1804,313 @@ int32 UTerraEditorPipelineLibrary::BuildAllMasterSubstrateMaterialsAndInstances(
 			continue;
 		}
 
-		FString ParentKey = TEXT("MM_Terra_LithicDisp");
-		if (Spec.Domain == TEXT("FUNGI"))
-		{
-			ParentKey = TEXT("MM_Terra_BiolumFungi");
-		}
-		else if (Spec.Domain == TEXT("FLORA") && Spec.Code != TEXT("FL_03") && Spec.Code != TEXT("FL_04"))
-		{
-			// Foliar chlorophyll SSS (`FL_01` Moss, `FL_02` Fern, `FL_05` Waterlily); woody stumps/bark (`FL_03/04`) stay opaque LithicDisp!
-			ParentKey = TEXT("MM_Terra_BotanicalSSS");
-		}
-		else if (Spec.Domain == TEXT("FAUNA"))
-		{
-			ParentKey = TEXT("MM_Terra_ChitinIridescent");
-		}
-		else if (Spec.Code == TEXT("MN_01") || Spec.Code == TEXT("MN_02"))
-		{
-			ParentKey = TEXT("MM_Terra_CalciteCrystal");
-		}
-
-		UMaterial* ParentMat = MasterMaterials.FindRef(ParentKey);
-		if (!ParentMat)
-		{
-			continue;
-		}
-
 		const FString SpecimenFolder = FPaths::GetPath(Spec.ImportedAssetPath);
 		const TArray<FString> FolderAssets = UEditorAssetLibrary::ListAssets(SpecimenFolder, true, false);
 
-		UTexture2D* FoundBaseColor = nullptr;
-		UTexture2D* FoundNormal = nullptr;
-		UTexture2D* FoundORM = nullptr;
-		UTexture2D* FoundHeight16 = nullptr;
-
-		if (!Spec.ImportedHeight16AssetPath.IsEmpty() && UEditorAssetLibrary::DoesAssetExist(Spec.ImportedHeight16AssetPath))
-		{
-			FoundHeight16 = Cast<UTexture2D>(UEditorAssetLibrary::LoadAsset(Spec.ImportedHeight16AssetPath));
-		}
-
+		TArray<FClassifiedTex> FolderTextures;
 		for (const FString& AssetPath : FolderAssets)
 		{
-			UTexture2D* Tex = Cast<UTexture2D>(UEditorAssetLibrary::LoadAsset(AssetPath));
+			const FString CleanPkgPath = AssetPath.Contains(TEXT(".")) ? AssetPath.Left(AssetPath.Find(TEXT("."))) : AssetPath;
+			UObject* LoadedObj = UEditorAssetLibrary::LoadAsset(CleanPkgPath);
+			if (UMaterial* OrphanGltfMat = Cast<UMaterial>(LoadedObj))
+			{
+				// Purge unused legacy glTF-generated UMaterials inside /Specimens/ so only clean Substrate MIs exist (0 compile warnings)
+				UEditorAssetLibrary::DeleteLoadedAsset(OrphanGltfMat);
+				continue;
+			}
+			UTexture2D* Tex = Cast<UTexture2D>(LoadedObj);
 			if (!Tex)
 			{
 				continue;
 			}
 			const FString Lower = Tex->GetName().ToLower();
-			if (Lower.Contains(TEXT("16bit")) || Lower.EndsWith(TEXT("_h")))
+			FClassifiedTex Item;
+			Item.Tex = Tex;
+			Item.LowerName = Lower;
+
+			if (Lower.Contains(TEXT("16bit")) || Lower.EndsWith(TEXT("_h")) || Lower.Contains(TEXT("_disp_")))
 			{
+				Item.Role = ETexChannelRole::Height16;
 				ApplyLosslessTextureSettings(Tex, false, false, false, true);
-				if (!FoundHeight16)
-				{
-					FoundHeight16 = Tex;
-				}
 			}
-			else if (Tex->CompressionSettings == TC_Normalmap || Lower.Contains(TEXT("nor")) || Lower.Contains(TEXT("normal")))
+			else if (Lower.Contains(TEXT("_alpha")) || Lower.EndsWith(TEXT("alpha")))
 			{
+				Item.Role = ETexChannelRole::Alpha;
+				// Non-VT + Sharpen5 mipmaps so 4K canopy leaves & pine needles are 100% VRAM-resident and preserve distant alpha coverage!
+				Tex->Modify();
+				Tex->SRGB = false;
+				Tex->CompressionSettings = TC_Masks;
+				Tex->LODGroup = TEXTUREGROUP_WorldSpecular;
+				Tex->MaxTextureSize = 0;
+				Tex->MipGenSettings = TMGS_Sharpen5;
+				Tex->VirtualTextureStreaming = false;
+				Tex->PostEditChange();
+				Tex->UpdateResource();
+				Tex->MarkPackageDirty();
+				UEditorAssetLibrary::SaveLoadedAsset(Tex, false);
+			}
+			else if (Tex->CompressionSettings == TC_Normalmap || Lower.Contains(TEXT("_nor_")) || Lower.Contains(TEXT("nor_")) || Lower.Contains(TEXT("normal")))
+			{
+				Item.Role = ETexChannelRole::Normal;
 				ApplyLosslessTextureSettings(Tex, true, true, false, false);
-				if (!FoundNormal)
-				{
-					FoundNormal = Tex;
-				}
 			}
-			else if (!Tex->SRGB || Lower.Contains(TEXT("rough")) || Lower.Contains(TEXT("arm")) || Lower.Contains(TEXT("orm")) || Lower.Contains(TEXT("occlusion")))
+			else if (Lower.Contains(TEXT("_arm_")) || Lower.Contains(TEXT("arm_")) || Lower.Contains(TEXT("_orm_")) || Lower.Contains(TEXT("rough")) || Lower.Contains(TEXT("occlusion")))
 			{
+				Item.Role = ETexChannelRole::ORM;
 				ApplyLosslessTextureSettings(Tex, true, false, true, false);
-				if (!FoundORM)
-				{
-					FoundORM = Tex;
-				}
 			}
 			else
 			{
+				Item.Role = ETexChannelRole::Diffuse;
 				ApplyLosslessTextureSettings(Tex, true, false, false, false);
-				if (!FoundBaseColor)
+			}
+			FolderTextures.Add(Item);
+		}
+
+		auto PickBestSlotTexture = [&](ETexChannelRole WantedRole, const FString& SlotToken) -> UTexture2D*
+		{
+			UTexture2D* Best = nullptr;
+			int32 BestScore = -10000;
+			for (const FClassifiedTex& Cand : FolderTextures)
+			{
+				if (Cand.Role != WantedRole)
 				{
-					FoundBaseColor = Tex;
+					continue;
+				}
+				int32 Score = 0;
+				if (!Spec.PolyHavenId.IsEmpty() && Cand.LowerName.StartsWith(Spec.PolyHavenId.ToLower()))
+				{
+					Score += 220;
+				}
+				if (Cand.LowerName.Contains(TEXT("_4k"))) Score += 120;
+				if (Cand.LowerName.Contains(TEXT("_1k"))) Score -= 120;
+				if (WantedRole == ETexChannelRole::Normal)
+				{
+					if (Cand.LowerName.Contains(TEXT("nor_dx"))) Score += 60;
+					if (Cand.LowerName.Contains(TEXT("nor_gl"))) Score -= 60;
+				}
+				if (SlotToken == TEXT("__root_trunk__"))
+				{
+					if (Cand.LowerName.Contains(TEXT("leaves")) || Cand.LowerName.Contains(TEXT("branch")) || Cand.LowerName.Contains(TEXT("twig")))
+					{
+						Score -= 300;
+					}
+				}
+				else if (!SlotToken.IsEmpty())
+				{
+					if (Cand.LowerName.Contains(SlotToken))
+					{
+						Score += 250;
+					}
+					else
+					{
+						Score -= 150;
+					}
+				}
+				if (Score > BestScore)
+				{
+					BestScore = Score;
+					Best = Cand.Tex;
 				}
 			}
-		}
-
-		const FString MiName = FString::Printf(TEXT("MI_%s_%s"), *Spec.Code, *Spec.SpecimenId);
-		const FString MiPkgPath = TEXT("/Game/TerraScale/Materials/Instances/") + MiName;
-
-		UMaterialInstanceConstant* MIC = nullptr;
-		if (UEditorAssetLibrary::DoesAssetExist(MiPkgPath))
-		{
-			MIC = Cast<UMaterialInstanceConstant>(UEditorAssetLibrary::LoadAsset(MiPkgPath));
-		}
-		if (!MIC)
-		{
-			UPackage* MiPkg = CreatePackage(*MiPkgPath);
-			MiPkg->FullyLoad();
-			UMaterialInstanceConstantFactoryNew* MiFactory = NewObject<UMaterialInstanceConstantFactoryNew>();
-			MiFactory->InitialParent = ParentMat;
-			MIC = Cast<UMaterialInstanceConstant>(MiFactory->FactoryCreateNew(
-				UMaterialInstanceConstant::StaticClass(),
-				MiPkg,
-				*MiName,
-				RF_Public | RF_Standalone,
-				nullptr,
-				GWarn));
-			FAssetRegistryModule::AssetCreated(MIC);
-		}
-
-		UMaterialEditingLibrary::SetMaterialInstanceParent(MIC, ParentMat);
-		if (FoundBaseColor)
-		{
-			UMaterialEditingLibrary::SetMaterialInstanceTextureParameterValue(MIC, TEXT("BaseColorMap"), FoundBaseColor);
-		}
-		if (FoundNormal)
-		{
-			UMaterialEditingLibrary::SetMaterialInstanceTextureParameterValue(MIC, TEXT("NormalMap"), FoundNormal);
-		}
-		if (FoundORM)
-		{
-			UMaterialEditingLibrary::SetMaterialInstanceTextureParameterValue(MIC, TEXT("ORMMap"), FoundORM);
-		}
-		if (FoundHeight16 && ParentKey == TEXT("MM_Terra_LithicDisp"))
-		{
-			UMaterialEditingLibrary::SetMaterialInstanceTextureParameterValue(MIC, TEXT("HeightMap16"), FoundHeight16);
-		}
-
-		// Physically grounded species coloration for untextured Micro-CT scans & distinct botanical/mineral specimens
-		if (Spec.Code == TEXT("CR_03"))
-		{
-			// Camponotus japonicus (Japanese Black Carpenter Ant)
-			UMaterialEditingLibrary::SetMaterialInstanceVectorParameterValue(MIC, TEXT("ChitinTint"), FLinearColor(0.045f, 0.036f, 0.030f, 1.0f));
-			UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(MIC, TEXT("ThinFilmThickness"), 0.16f);
-		}
-		else if (Spec.Code == TEXT("CR_16"))
-		{
-			// Dryophytes japonicus (Japanese Emerald Tree Frog)
-			UMaterialEditingLibrary::SetMaterialInstanceVectorParameterValue(MIC, TEXT("ChitinTint"), FLinearColor(0.14f, 0.58f, 0.16f, 1.0f));
-			UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(MIC, TEXT("EpicuticleWaxRoughness"), 0.07f);
-			UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(MIC, TEXT("ThinFilmThickness"), 0.05f);
-		}
-		else if (Spec.Code == TEXT("FL_03") || Spec.Code == TEXT("FL_04"))
-		{
-			// Quercus robur / Salix alba (Opaque Old-Growth Oak Stump & Weathered Bark — rich natural brown wood, zero leaf wrap-SSS)
-			UMaterialEditingLibrary::SetMaterialInstanceVectorParameterValue(MIC, TEXT("AlbedoTint"), FLinearColor(0.68f, 0.56f, 0.44f, 1.0f));
-			UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(MIC, TEXT("RoughnessScale"), 1.15f);
-			UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(MIC, TEXT("WetMicroSheenWeight"), 0.08f);
-			UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(MIC, TEXT("DisplacementGain"), 0.35f);
-		}
-		else if (Spec.Code == TEXT("FL_01") || Spec.Code == TEXT("FL_02"))
-		{
-			// Deep lush woodland emerald chlorophyll + white-card cutout for Polytrichum Moss & Dryopteris Ferns
-			UMaterialEditingLibrary::SetMaterialInstanceVectorParameterValue(MIC, TEXT("AlbedoTint"), FLinearColor(0.72f, 0.94f, 0.62f, 1.0f));
-			UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(MIC, TEXT("CutoutMaskStrength"), 1.0f);
-		}
-		else if (Spec.Code == TEXT("FL_05"))
-		{
-			// Nymphaea tetragona (Freshwater Waterlily Floating Rosette)
-			UMaterialEditingLibrary::SetMaterialInstanceVectorParameterValue(MIC, TEXT("AlbedoTint"), FLinearColor(0.32f, 0.85f, 0.36f, 1.0f));
-		}
-		else if (Spec.Code == TEXT("MN_01"))
-		{
-			// Calcite Rhombohedral Crystal Cluster
-			UMaterialEditingLibrary::SetMaterialInstanceVectorParameterValue(MIC, TEXT("CrystalAlbedoTint"), FLinearColor(0.75f, 0.94f, 1.0f, 1.0f));
-		}
-		else if (Spec.Code == TEXT("MN_02"))
-		{
-			// Quartz Hexagonal Prism Cluster
-			UMaterialEditingLibrary::SetMaterialInstanceVectorParameterValue(MIC, TEXT("CrystalAlbedoTint"), FLinearColor(0.95f, 0.90f, 1.0f, 1.0f));
-		}
-
-		UMaterialEditingLibrary::UpdateMaterialInstance(MIC);
-		SavePackageDirect(MIC->GetOutermost(), MIC);
+			return Best;
+		};
 
 		Mesh->Modify();
 		const int32 NumSlots = FMath::Max(1, Mesh->GetStaticMaterials().Num());
 		for (int32 SlotIdx = 0; SlotIdx < NumSlots; ++SlotIdx)
 		{
+			const FString SlotNameLow = Mesh->GetStaticMaterials().IsValidIndex(SlotIdx)
+				? Mesh->GetStaticMaterials()[SlotIdx].MaterialSlotName.ToString().ToLower()
+				: FString();
+
+			FString SlotToken;
+			FString ParentKey = TEXT("MM_Terra_LithicDisp");
+
+			if (SlotNameLow.Contains(TEXT("leaves")))
+			{
+				SlotToken = TEXT("leaves");
+				ParentKey = TEXT("MM_Terra_BotanicalSSS");
+			}
+			else if (SlotNameLow.Contains(TEXT("twig")))
+			{
+				SlotToken = TEXT("twig");
+				ParentKey = TEXT("MM_Terra_BotanicalSSS");
+			}
+			else if (SlotNameLow.Contains(TEXT("branch")))
+			{
+				SlotToken = TEXT("branch");
+				ParentKey = TEXT("MM_Terra_LithicDisp");
+			}
+			else if (SlotNameLow.Contains(TEXT("bark")))
+			{
+				SlotToken = TEXT("bark");
+				ParentKey = TEXT("MM_Terra_LithicDisp");
+			}
+			else if (SlotNameLow.Contains(TEXT("trunk")) || Spec.Code == TEXT("TR_01"))
+			{
+				SlotToken = TEXT("__root_trunk__");
+				ParentKey = TEXT("MM_Terra_LithicDisp");
+			}
+			else if (Spec.Domain == TEXT("FUNGI"))
+			{
+				ParentKey = TEXT("MM_Terra_BiolumFungi");
+			}
+			else if (Spec.Domain == TEXT("FAUNA"))
+			{
+				ParentKey = TEXT("MM_Terra_ChitinIridescent");
+			}
+			else if (Spec.Code == TEXT("MN_01") || Spec.Code == TEXT("MN_02"))
+			{
+				ParentKey = TEXT("MM_Terra_CalciteCrystal");
+			}
+			else if (Spec.Domain == TEXT("FLORA") &&
+				Spec.Code != TEXT("FL_03") &&
+				Spec.Code != TEXT("FL_04") &&
+				Spec.Code != TEXT("TR_03") &&
+				Spec.Code != TEXT("TR_04"))
+			{
+				// Masked foliar chlorophyll SSS (`FL_01` Moss, `FL_02` Fern, `FL_05` Waterlily, `FL_06` Shrub)
+				ParentKey = TEXT("MM_Terra_BotanicalSSS");
+			}
+
+			UMaterial* ParentMat = MasterMaterials.FindRef(ParentKey);
+			if (!ParentMat)
+			{
+				continue;
+			}
+
+			UTexture2D* FoundBaseColor = PickBestSlotTexture(ETexChannelRole::Diffuse, SlotToken);
+			UTexture2D* FoundNormal = PickBestSlotTexture(ETexChannelRole::Normal, SlotToken);
+			UTexture2D* FoundORM = PickBestSlotTexture(ETexChannelRole::ORM, SlotToken);
+			UTexture2D* FoundAlpha = PickBestSlotTexture(ETexChannelRole::Alpha, SlotToken);
+			UTexture2D* FoundHeight16 = PickBestSlotTexture(ETexChannelRole::Height16, SlotToken);
+			if (!FoundHeight16 && !Spec.ImportedHeight16AssetPath.IsEmpty() && UEditorAssetLibrary::DoesAssetExist(Spec.ImportedHeight16AssetPath))
+			{
+				FoundHeight16 = Cast<UTexture2D>(UEditorAssetLibrary::LoadAsset(Spec.ImportedHeight16AssetPath));
+			}
+
+			const FString MiName = (SlotIdx == 0)
+				? FString::Printf(TEXT("MI_%s_%s"), *Spec.Code, *Spec.SpecimenId)
+				: FString::Printf(TEXT("MI_%s_%s_Slot%d"), *Spec.Code, *Spec.SpecimenId, SlotIdx);
+			const FString MiPkgPath = TEXT("/Game/TerraScale/Materials/Instances/") + MiName;
+
+			UMaterialInstanceConstant* MIC = nullptr;
+			if (UEditorAssetLibrary::DoesAssetExist(MiPkgPath))
+			{
+				MIC = Cast<UMaterialInstanceConstant>(UEditorAssetLibrary::LoadAsset(MiPkgPath));
+			}
+			if (!MIC)
+			{
+				UPackage* MiPkg = CreatePackage(*MiPkgPath);
+				MiPkg->FullyLoad();
+				UMaterialInstanceConstantFactoryNew* MiFactory = NewObject<UMaterialInstanceConstantFactoryNew>();
+				MiFactory->InitialParent = ParentMat;
+				MIC = Cast<UMaterialInstanceConstant>(MiFactory->FactoryCreateNew(
+					UMaterialInstanceConstant::StaticClass(),
+					MiPkg,
+					*MiName,
+					RF_Public | RF_Standalone,
+					nullptr,
+					GWarn));
+				FAssetRegistryModule::AssetCreated(MIC);
+			}
+
+			UMaterialEditingLibrary::SetMaterialInstanceParent(MIC, ParentMat);
+			UMaterialEditingLibrary::ClearAllMaterialInstanceParameters(MIC);
+
+			if (FoundBaseColor)
+			{
+				UMaterialEditingLibrary::SetMaterialInstanceTextureParameterValue(MIC, TEXT("BaseColorMap"), FoundBaseColor);
+			}
+			if (FoundNormal)
+			{
+				UMaterialEditingLibrary::SetMaterialInstanceTextureParameterValue(MIC, TEXT("NormalMap"), FoundNormal);
+			}
+			if (FoundORM)
+			{
+				UMaterialEditingLibrary::SetMaterialInstanceTextureParameterValue(MIC, TEXT("ORMMap"), FoundORM);
+			}
+			if (ParentKey == TEXT("MM_Terra_BotanicalSSS"))
+			{
+				if (FoundBaseColor && FoundAlpha)
+				{
+					DilateFoliageBaseColorFromAlphaMask(FoundBaseColor, FoundAlpha);
+				}
+				UMaterialEditingLibrary::SetMaterialInstanceTextureParameterValue(
+					MIC, TEXT("AlphaCutoutMap"), FoundAlpha ? FoundAlpha : DefAlphaSolidNonVT);
+				if (Spec.Code == TEXT("TR_01") || Spec.Code == TEXT("TR_02") || Spec.Code == TEXT("FL_06"))
+				{
+					UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(MIC, TEXT("AlphaCoverageBoost"), 1.25f);
+				}
+				else if (Spec.Code == TEXT("FL_01"))
+				{
+					UMaterialEditingLibrary::SetMaterialInstanceVectorParameterValue(MIC, TEXT("AlbedoTint"), FLinearColor(0.76f, 1.05f, 0.58f, 1.0f));
+					UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(MIC, TEXT("AlphaCoverageBoost"), 1.05f);
+				}
+			}
+			if (FoundHeight16 && ParentKey == TEXT("MM_Terra_LithicDisp"))
+			{
+				UMaterialEditingLibrary::SetMaterialInstanceTextureParameterValue(MIC, TEXT("HeightMap16"), FoundHeight16);
+			}
+
+			// Physically grounded species parameters for untextured Micro-CT fauna & mineral specimens
+			if (Spec.Code == TEXT("CR_03"))
+			{
+				UMaterialEditingLibrary::SetMaterialInstanceVectorParameterValue(MIC, TEXT("ChitinTint"), FLinearColor(0.045f, 0.036f, 0.030f, 1.0f));
+				UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(MIC, TEXT("ThinFilmThickness"), 0.16f);
+			}
+			else if (Spec.Code == TEXT("CR_16"))
+			{
+				UMaterialEditingLibrary::SetMaterialInstanceVectorParameterValue(MIC, TEXT("ChitinTint"), FLinearColor(0.14f, 0.58f, 0.16f, 1.0f));
+				UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(MIC, TEXT("EpicuticleWaxRoughness"), 0.07f);
+				UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(MIC, TEXT("ThinFilmThickness"), 0.05f);
+			}
+			else if (ParentKey == TEXT("MM_Terra_LithicDisp") &&
+				(Spec.Domain == TEXT("FLORA") || Spec.Code == TEXT("TR_01") || Spec.Code == TEXT("TR_02")))
+			{
+				// Natural 4K photogrammetry wood bark & branches (rough dry bark exterior, subtle organic displacement)
+				UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(MIC, TEXT("RoughnessScale"), 1.08f);
+				UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(MIC, TEXT("WetMicroSheenWeight"), 0.06f);
+				UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(MIC, TEXT("DisplacementGain"), 0.25f);
+			}
+			else if (Spec.Code == TEXT("MN_01"))
+			{
+				UMaterialEditingLibrary::SetMaterialInstanceVectorParameterValue(MIC, TEXT("CrystalAlbedoTint"), FLinearColor(0.75f, 0.94f, 1.0f, 1.0f));
+			}
+			else if (Spec.Code == TEXT("MN_02"))
+			{
+				UMaterialEditingLibrary::SetMaterialInstanceVectorParameterValue(MIC, TEXT("CrystalAlbedoTint"), FLinearColor(0.95f, 0.90f, 1.0f, 1.0f));
+			}
+
+			UMaterialEditingLibrary::UpdateMaterialInstance(MIC);
+			SavePackageDirect(MIC->GetOutermost(), MIC);
 			Mesh->SetMaterial(SlotIdx, MIC);
+			++BuiltCount;
+		}
+		const float WantedFallbackPct = Spec.Code == TEXT("TR_01") ? 0.30f : 1.0f;
+		const ENaniteShapePreservation WantedShape = (Spec.Domain == TEXT("FLORA"))
+			? ENaniteShapePreservation::PreserveArea
+			: ENaniteShapePreservation::None;
+		const FMeshNaniteSettings& CurNanite = Mesh->GetNaniteSettings();
+		if (CurNanite.TargetMinimumResidencyInKB != MAX_uint32 ||
+			CurNanite.FallbackTarget != ENaniteFallbackTarget::PercentTriangles ||
+			!FMath::IsNearlyEqual(CurNanite.FallbackPercentTriangles, WantedFallbackPct, 1e-3f) ||
+			CurNanite.ShapePreservation != WantedShape)
+		{
+			FMeshNaniteSettings Nanite = CurNanite;
+			Nanite.bEnabled = true;
+			Nanite.TargetMinimumResidencyInKB = MAX_uint32;
+			Nanite.KeepPercentTriangles = 1.0f;
+			Nanite.FallbackTarget = ENaniteFallbackTarget::PercentTriangles;
+			Nanite.FallbackPercentTriangles = WantedFallbackPct;
+			Nanite.FallbackRelativeError = 0.0f;
+			Nanite.ShapePreservation = WantedShape;
+			Mesh->SetNaniteSettings(Nanite);
+			Mesh->Build(false);
 		}
 		Mesh->PostEditChange();
 		UEditorAssetLibrary::SaveLoadedAsset(Mesh, false);
-		++BuiltCount;
 	}
 
 	UE_LOG(LogTerraEditorPipeline, Display, TEXT("Built %d Master Substrate Materials + Specimen Material Instances."), BuiltCount);
@@ -1726,14 +2214,22 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 		ADirectionalLight* Sun = World->SpawnActor<ADirectionalLight>(
 			ADirectionalLight::StaticClass(),
 			CrustPositionOn10KmSphere(0.0, 0.0, 1200.0),
-			FRotator(-42.0f, 52.0f, 0.0f),
+			FRotator(-42.0f, 48.0f, 0.0f),
 			SpawnParams);
 		if (Sun && Sun->GetLightComponent())
 		{
 			Sun->SetActorLabel(TEXT("Terra_DocumentarySunLight"));
 			Sun->GetLightComponent()->SetMobility(EComponentMobility::Movable);
-			Sun->GetLightComponent()->SetIntensity(11.0f);
-			Sun->GetLightComponent()->SetLightColor(FLinearColor(1.0f, 0.965f, 0.90f));
+			Sun->GetLightComponent()->SetIntensity(5.6f);
+			Sun->GetLightComponent()->SetLightColor(FLinearColor(1.0f, 0.96f, 0.89f));
+			Sun->GetLightComponent()->SetVolumetricScatteringIntensity(1.15f);
+			Sun->GetLightComponent()->SetTransmission(true);
+			if (UDirectionalLightComponent* DirComp = Cast<UDirectionalLightComponent>(Sun->GetLightComponent()))
+			{
+				DirComp->SetAtmosphereSunLight(true);
+				DirComp->SetEnableLightShaftOcclusion(true);
+				DirComp->SetLightSourceAngle(0.65f);
+			}
 		}
 
 		AActor* SkyAtmosHost = World->SpawnActor<AActor>(
@@ -1766,7 +2262,38 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 		{
 			Sky->SetActorLabel(TEXT("Terra_DocumentarySkyLight"));
 			Sky->GetLightComponent()->SetMobility(EComponentMobility::Movable);
+			Sky->GetLightComponent()->SetRealTimeCapture(true);
 			Sky->GetLightComponent()->bRealTimeCapture = true;
+			Sky->GetLightComponent()->SetIntensity(2.85f);
+			Sky->GetLightComponent()->bLowerHemisphereIsBlack = false;
+			Sky->GetLightComponent()->LowerHemisphereColor = FLinearColor(0.11f, 0.17f, 0.09f);
+			Sky->GetLightComponent()->SetVolumetricScatteringIntensity(0.85f);
+			Sky->GetLightComponent()->MarkRenderStateDirty();
+			Sky->GetLightComponent()->RecaptureSky();
+		}
+
+		AExponentialHeightFog* Fog = World->SpawnActor<AExponentialHeightFog>(
+			AExponentialHeightFog::StaticClass(),
+			CrustPositionOn10KmSphere(0.0, 0.0, -60.0),
+			FRotator::ZeroRotator,
+			SpawnParams);
+		if (Fog && Fog->GetComponent())
+		{
+			Fog->SetActorLabel(TEXT("Terra_VolumetricForestMist"));
+			UExponentialHeightFogComponent* FogComp = Fog->GetComponent();
+			FogComp->SetFogDensity(0.0075f);
+			FogComp->SetFogHeightFalloff(0.18f);
+			FogComp->SetFogInscatteringColor(FLinearColor(0.28f, 0.40f, 0.34f));
+			FogComp->SetDirectionalInscatteringColor(FLinearColor(0.96f, 0.82f, 0.56f));
+			FogComp->SetDirectionalInscatteringExponent(8.0f);
+			FogComp->SetFogMaxOpacity(0.52f);
+			FogComp->SetFogCutoffDistance(250000.0f); // Cut off before +15 km Orbital Globe altitude
+			FogComp->SetVolumetricFog(true);
+			FogComp->SetVolumetricFogScatteringDistribution(0.35f);
+			FogComp->SetVolumetricFogAlbedo(FColor(236, 244, 234));
+			FogComp->SetVolumetricFogExtinctionScale(1.10f);
+			FogComp->SetVolumetricFogDistance(6500.0f);
+			FogComp->SetVolumetricFogNearFadeInDistance(35.0f);
 		}
 
 		APostProcessVolume* PPV = World->SpawnActor<APostProcessVolume>(
@@ -1782,11 +2309,15 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 			PPV->Settings.bOverride_AutoExposureMethod = true;
 			PPV->Settings.AutoExposureMethod = AEM_Histogram;
 			PPV->Settings.bOverride_AutoExposureMinBrightness = true;
-			PPV->Settings.AutoExposureMinBrightness = -5.5f;
+			PPV->Settings.AutoExposureMinBrightness = -4.5f;
 			PPV->Settings.bOverride_AutoExposureMaxBrightness = true;
 			PPV->Settings.AutoExposureMaxBrightness = 14.0f;
 			PPV->Settings.bOverride_AutoExposureBias = true;
-			PPV->Settings.AutoExposureBias = 0.65f;
+			PPV->Settings.AutoExposureBias = -0.35f;
+			PPV->Settings.bOverride_LocalExposureHighlightContrastScale = true;
+			PPV->Settings.LocalExposureHighlightContrastScale = 0.78f;
+			PPV->Settings.bOverride_LocalExposureShadowContrastScale = true;
+			PPV->Settings.LocalExposureShadowContrastScale = 0.68f;
 			PPV->Settings.bOverride_AutoExposureSpeedUp = true;
 			PPV->Settings.AutoExposureSpeedUp = 2.8f;
 			PPV->Settings.bOverride_AutoExposureSpeedDown = true;
@@ -1953,137 +2484,232 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 			return CrustPositionOn10KmSphere(XCm, YCm, H + ExtraHeightCm);
 		};
 
-		UStaticMesh* BasaltMesh = MeshByCode.FindRef(TEXT("RK_01"));
-		UStaticMesh* MossRockMesh = MeshByCode.FindRef(TEXT("RK_02"));
-		UStaticMesh* OakStumpMesh = MeshByCode.FindRef(TEXT("FL_04"));
-		UStaticMesh* BarkMesh = MeshByCode.FindRef(TEXT("FL_03"));
-		UStaticMesh* FernMesh = MeshByCode.FindRef(TEXT("FL_02"));
-		UStaticMesh* MossCarpetMesh = MeshByCode.FindRef(TEXT("FL_01"));
+		UStaticMesh* BasaltMesh = MeshByCode.FindRef(TEXT("RK_01"));       // 183 cm 4K boulder
+		UStaticMesh* MossRockMesh = MeshByCode.FindRef(TEXT("RK_02"));     // 300 cm 4K mossy boulder (centered single hero)
+		UStaticMesh* KarstCliffMesh = MeshByCode.FindRef(TEXT("RK_03"));   // 495 cm 4K karst cliff wall
+		UStaticMesh* OakStumpMesh = MeshByCode.FindRef(TEXT("FL_04"));     // 159 cm 4K oak stump
+		UStaticMesh* BarkMesh = MeshByCode.FindRef(TEXT("FL_03"));         // 46.5 cm 4K curved bark arch
+		UStaticMesh* FernMesh = MeshByCode.FindRef(TEXT("FL_02"));         // 99 cm 4K alpha-masked fern rosette
+		UStaticMesh* MossCarpetMesh = MeshByCode.FindRef(TEXT("FL_01"));   // 8.8 cm 4K 42-stem circular moss cushion
+		UStaticMesh* ShrubMesh = MeshByCode.FindRef(TEXT("FL_06"));        // 169 cm 4K alpha-masked woodland shrub
+		UStaticMesh* CanopyTreeMesh = MeshByCode.FindRef(TEXT("TR_01"));   // 421 cm (3.41m tall) 1.76M-tri 4K broadleaf canopy tree
+		UStaticMesh* PineTreeMesh = MeshByCode.FindRef(TEXT("TR_02"));     // 130 cm 145K-vert 4K red pine
+		UStaticMesh* RootArchMesh = MeshByCode.FindRef(TEXT("TR_03"));     // 412 cm 225K-tri 4K gnarled root archway
+		UStaticMesh* FallenLogMesh = MeshByCode.FindRef(TEXT("TR_04"));    // 405 cm 155K-tri 4K mossy fallen birch trunk
 		UStaticMesh* StalactiteMesh = MeshByCode.FindRef(TEXT("MN_04"));
 		UStaticMesh* CalciteMesh = MeshByCode.FindRef(TEXT("MN_01"));
 		UStaticMesh* QuartzMesh = MeshByCode.FindRef(TEXT("MN_02"));
 		UStaticMesh* MycenaMesh = MeshByCode.FindRef(TEXT("FG_01"));
-		UStaticMesh* WaterlilyMesh = MeshByCode.FindRef(TEXT("FL_05"));
+		UStaticMesh* WaterlilyMesh = MeshByCode.FindRef(TEXT("FL_05"));    // 60 cm 4K alpha-masked waterlily rosette
 
 		FRandomStream Rng(20260230);
-		TArray<FTransform> StumpTfs, FernTfs, MossTfs, BarkTfs, BasaltOutcropTfs, MossStoneTfs, StalactiteFormationTfs;
+		TArray<FTransform> CanopyTreeTfs, PineTfs, RootArchTfs, FallenLogTfs, ShrubTfs;
+		TArray<FTransform> StumpTfs, FernTfs, MossTfs, BarkTfs, BasaltOutcropTfs, KarstCliffTfs, MossStoneTfs, StalactiteFormationTfs;
 
-		// 2. BM_01 Lush Temperate Forest Grove: Towering Gnarled Oak Trunks, Walkable 1:1 Stumps, Mossy Boulders & Fern Thickets
+		// 2A. Towering Multi-Story Forest Canopy (TR_01 Broadleaf Oaks 5.2m~8.4m + TR_02 Pines 1.8m~3.8m + FL_06 Shrubs)
+		const TArray<FVector2D> HeroCanopyTrees = {
+			FVector2D(-290.0, -80.0),  FVector2D(310.0, -60.0),
+			FVector2D(-260.0, 185.0),  FVector2D(320.0, 220.0),
+			FVector2D(-310.0, 440.0),  FVector2D(295.0, 460.0),
+			FVector2D(-560.0, -280.0), FVector2D(540.0, -260.0),
+			FVector2D(-620.0, 40.0),   FVector2D(610.0, 80.0),
+			FVector2D(-580.0, 340.0),  FVector2D(590.0, 360.0),
+			FVector2D(-480.0, 620.0),  FVector2D(490.0, 610.0),
+			FVector2D(-880.0, -140.0), FVector2D(890.0, -110.0),
+			FVector2D(-920.0, 220.0),  FVector2D(910.0, 250.0),
+			FVector2D(-860.0, 540.0),  FVector2D(870.0, 560.0),
+			FVector2D(-380.0, -520.0), FVector2D(410.0, -540.0),
+			// Waterside Canopy Grove around BM_09 Freshwater Wetland Pond
+			FVector2D(-820.0, 2650.0), FVector2D(840.0, 2680.0),
+			FVector2D(-960.0, 3150.0), FVector2D(950.0, 3180.0),
+			FVector2D(-720.0, 3680.0), FVector2D(740.0, 3660.0),
+			FVector2D(-180.0, 3890.0), FVector2D(260.0, 3860.0)
+		};
+		for (int32 t = 0; t < HeroCanopyTrees.Num(); ++t)
+		{
+			const FVector2D& TP = HeroCanopyTrees[t];
+			const FVector TreeLoc = SurfacePos(TP.X, TP.Y, -6.0);
+			const double ScXY = Rng.FRandRange(1.18f, 1.72f);
+			const double ScZ = ScXY * Rng.FRandRange(1.02f, 1.15f); // 5.6m ~ 8.8m tall lush emerald forest canopy!
+			CanopyTreeTfs.Add(FTransform(AlignRotatorToSphereUp(TreeLoc, Rng.FRandRange(0.0f, 360.0f)), TreeLoc, FVector(ScXY, ScXY, ScZ)));
+
+			// Companion understory shrubs & ferns nestled around canopy tree roots
+			for (int32 u = 0; u < 3; ++u)
+			{
+				const double UAng = (u / 3.0) * TWO_PI + Rng.FRandRange(-0.35f, 0.35f);
+				const double URad = Rng.FRandRange(95.0f, 185.0f);
+				const double UX = TP.X + FMath::Cos(UAng) * URad;
+				const double UY = TP.Y + FMath::Sin(UAng) * URad;
+				if (FVector2D(UX - 95.0, UY - 125.0).Size() < 55.0 || FMath::Abs(UX) < 110.0)
+				{
+					continue;
+				}
+				const FVector UPos = SurfacePos(UX, UY, -4.0);
+				if (u == 0)
+				{
+					ShrubTfs.Add(FTransform(AlignRotatorToSphereUp(UPos, Rng.FRandRange(0.0f, 360.0f)), UPos, FVector(Rng.FRandRange(0.55f, 0.98f))));
+				}
+				else
+				{
+					PineTfs.Add(FTransform(AlignRotatorToSphereUp(UPos, Rng.FRandRange(0.0f, 360.0f)), UPos, FVector(Rng.FRandRange(1.25f, 2.55f))));
+				}
+			}
+		}
+
+		// Gnarled Beech Root Archways (TR_03) & Fallen Mossy Nurse Logs (TR_04) framing the woodland trail
+		const TArray<TPair<FVector2D, float>> RootPlacements = {
+			{FVector2D(235.0, 145.0), -65.0f},   // Ancient root system behind the Micro-Dungeon glade
+			{FVector2D(-245.0, 95.0), 75.0f},
+			{FVector2D(-230.0, 340.0), 68.0f},
+			{FVector2D(240.0, 390.0), -72.0f},
+			{FVector2D(-260.0, 650.0), 45.0f},   // Draping the Karst Sinkhole rim
+			{FVector2D(265.0, 660.0), -45.0f},
+			{FVector2D(-640.0, 2520.0), 35.0f},
+			{FVector2D(660.0, 2560.0), -35.0f}
+		};
+		for (const auto& RP : RootPlacements)
+		{
+			const FVector RLoc = SurfacePos(RP.Key.X, RP.Key.Y, -8.0);
+			RootArchTfs.Add(FTransform(AlignRotatorToSphereUp(RLoc, RP.Value), RLoc, FVector(Rng.FRandRange(0.75f, 1.08f))));
+		}
+
+		const TArray<TPair<FVector2D, float>> FallenLogPlacements = {
+			{FVector2D(-310.0, -180.0), 32.0f},
+			{FVector2D(335.0, 45.0), -24.0f},
+			{FVector2D(-340.0, 265.0), 18.0f},
+			{FVector2D(360.0, 510.0), -38.0f},
+			{FVector2D(-420.0, -390.0), 52.0f},
+			{FVector2D(440.0, -350.0), -48.0f},
+			{FVector2D(-760.0, 2890.0), 78.0f},
+			{FVector2D(780.0, 3380.0), -82.0f}
+		};
+		for (const auto& LP : FallenLogPlacements)
+		{
+			const FVector LLoc = SurfacePos(LP.Key.X, LP.Key.Y, -14.0);
+			FallenLogTfs.Add(FTransform(AlignRotatorToSphereUp(LLoc, LP.Value), LLoc, FVector(Rng.FRandRange(0.72f, 1.05f))));
+		}
+
+		// 2B. Authentic 1:1 Ancient Oak Stumps (FL_04 = 159 cm at 1.0x — NO artificial vertical stretching!)
 		struct FStumpPlacement { FVector2D Pos; double ScaleXY; double ScaleZ; };
 		const TArray<FStumpPlacement> HeroStumps = {
-			{FVector2D(-175.0, 20.0), 1.35, 1.55},   {FVector2D(185.0, -10.0), 1.25, 1.45},
-			{FVector2D(-295.0, 175.0), 2.35, 3.40},  {FVector2D(285.0, 210.0), 2.20, 3.25},
-			{FVector2D(-210.0, 390.0), 1.60, 2.20},  {FVector2D(225.0, 420.0), 1.75, 2.45},
-			{FVector2D(-440.0, -90.0), 2.65, 3.85},  {FVector2D(430.0, -120.0), 2.55, 3.70},
-			{FVector2D(-520.0, 280.0), 2.90, 4.10},  {FVector2D(510.0, 310.0), 2.80, 3.95},
-			{FVector2D(-380.0, 540.0), 2.40, 3.50},  {FVector2D(390.0, 530.0), 2.45, 3.60},
-			{FVector2D(-680.0, 60.0), 3.10, 4.30},   {FVector2D(690.0, 90.0), 3.05, 4.20},
-			{FVector2D(-320.0, -390.0), 2.10, 2.90}, {FVector2D(340.0, -410.0), 2.15, 3.00},
-			{FVector2D(162.0, 168.0), 1.00, 1.05}    // Exact 1:1 82 cm Oak Stump near the Micro-Dungeon without overlapping it!
+			{FVector2D(-175.0, 20.0), 0.92, 0.98},   {FVector2D(195.0, -25.0), 0.82, 0.88},
+			{FVector2D(-215.0, 240.0), 0.88, 0.95},  {FVector2D(225.0, 295.0), 0.95, 1.02},
+			{FVector2D(-195.0, 490.0), 0.78, 0.85},  {FVector2D(210.0, 510.0), 0.85, 0.92},
+			{FVector2D(-440.0, -90.0), 1.05, 1.10},  {FVector2D(430.0, -120.0), 1.00, 1.05},
+			{FVector2D(-320.0, -390.0), 0.90, 0.95}, {FVector2D(340.0, -410.0), 0.92, 0.96},
+			{FVector2D(168.0, 182.0), 0.68, 0.74}    // Mossy Oak Stump near the Micro-Dungeon without overlapping it!
 		};
 		for (int32 i = 0; i < HeroStumps.Num(); ++i)
 		{
 			const FStumpPlacement& HS = HeroStumps[i];
-			const FVector P = SurfacePos(HS.Pos.X, HS.Pos.Y, -4.0);
+			const FVector P = SurfacePos(HS.Pos.X, HS.Pos.Y, -9.0);
 			StumpTfs.Add(FTransform(AlignRotatorToSphereUp(P, Rng.FRandRange(0.0f, 360.0f)), P, FVector(HS.ScaleXY, HS.ScaleXY, HS.ScaleZ)));
 
-			// Lush woodland fern & moss collar + mossy forest stones around every oak trunk!
-			for (int32 k = 0; k < 14; ++k)
+			// Lush 1:1 woodland fern & moss collar around every stump!
+			for (int32 k = 0; k < 8; ++k)
 			{
-				const double Ang = (k / 14.0) * TWO_PI + Rng.FRandRange(-0.18f, 0.18f);
-				const double Rad = 36.0 * HS.ScaleXY + Rng.FRandRange(6.0f, 68.0f);
+				const double Ang = (k / 8.0) * TWO_PI + Rng.FRandRange(-0.22f, 0.22f);
+				const double Rad = 68.0 * HS.ScaleXY + Rng.FRandRange(10.0f, 52.0f);
 				const double FX = HS.Pos.X + FMath::Cos(Ang) * Rad;
 				const double FY = HS.Pos.Y + FMath::Sin(Ang) * Rad;
-				if (FVector2D(FX - 95.0, FY - 125.0).Size() < 26.0)
+				if (FVector2D(FX - 95.0, FY - 125.0).Size() < 42.0)
 				{
-					continue; // Keep Micro-Dungeon entrance unobstructed
+					continue; // Keep Micro-Dungeon clearing unobstructed
 				}
-				const FVector FP = SurfacePos(FX, FY, -0.3);
-				const double FS = Rng.FRandRange(1.35f, 2.85f);
-				FernTfs.Add(FTransform(AlignRotatorToSphereUp(FP, Rng.FRandRange(0.0f, 360.0f)), FP, FVector(FS)));
-				MossTfs.Add(FTransform(AlignRotatorToSphereUp(FP, Rng.FRandRange(0.0f, 360.0f)), FP, FVector(Rng.FRandRange(2.4f, 5.2f))));
-				if (k % 4 == 0)
+				const FVector FP = SurfacePos(FX, FY, -1.5);
+				FernTfs.Add(FTransform(AlignRotatorToSphereUp(FP, Rng.FRandRange(0.0f, 360.0f)), FP, FVector(Rng.FRandRange(0.52f, 0.98f))));
+				MossTfs.Add(FTransform(AlignRotatorToSphereUp(FP, Rng.FRandRange(0.0f, 360.0f)), FP, FVector(Rng.FRandRange(1.8f, 3.6f))));
+				if (k % 3 == 0)
 				{
-					BarkTfs.Add(FTransform(AlignRotatorToSphereUp(FP, Rng.FRandRange(0.0f, 360.0f)), FP, FVector(Rng.FRandRange(1.2f, 2.8f))));
-				}
-				if (k % 5 == 0)
-				{
-					MossStoneTfs.Add(FTransform(AlignRotatorToSphereUp(FP, Rng.FRandRange(0.0f, 360.0f)), FP, FVector(Rng.FRandRange(1.4f, 2.8f))));
+					BarkTfs.Add(FTransform(AlignRotatorToSphereUp(FP, Rng.FRandRange(0.0f, 360.0f)), FP, FVector(Rng.FRandRange(0.65f, 1.15f))));
 				}
 			}
 		}
 
-		// Dense emerald fern glades & mossy forest floor across BM_01 (framing a winding 1.1m trail from Spawn -> Micro-Dungeon -> Sinkhole)
-		for (int32 i = 0; i < 380; ++i)
+		// True-scale 4K alpha-cutout woodland ferns (FL_02 = 99 cm at 1.0x -> 0.45..1.08x) & moss cushions across BM_01
+		for (int32 i = 0; i < 250; ++i)
 		{
-			const double FX = Rng.FRandRange(-1400.0f, 1400.0f);
-			const double FY = Rng.FRandRange(-950.0f, 620.0f);
+			const double FX = Rng.FRandRange(-1350.0f, 1350.0f);
+			const double FY = Rng.FRandRange(-920.0f, 620.0f);
 			const double TrailCenterX = 35.0 * FMath::Sin(FY * 0.008);
-			if (FVector2D(FX, FY + 240.0).Size() < 75.0 || FMath::Abs(FX - TrailCenterX) < 52.0 || FVector2D(FX - 95.0, FY - 125.0).Size() < 28.0)
+			if (FVector2D(FX, FY + 240.0).Size() < 88.0 || FMath::Abs(FX - TrailCenterX) < 76.0 || FVector2D(FX - 95.0, FY - 125.0).Size() < 44.0)
 			{
 				continue;
 			}
-			const FVector FP = SurfacePos(FX, FY, -0.3);
-			const double FS = (FMath::Abs(FX - TrailCenterX) < 130.0) ? Rng.FRandRange(1.0f, 1.85f) : Rng.FRandRange(1.6f, 3.2f);
+			const FVector FP = SurfacePos(FX, FY, -1.5);
+			const double FS = (FMath::Abs(FX - TrailCenterX) < 155.0) ? Rng.FRandRange(0.42f, 0.72f) : Rng.FRandRange(0.62f, 1.08f);
 			FernTfs.Add(FTransform(AlignRotatorToSphereUp(FP, Rng.FRandRange(0.0f, 360.0f)), FP, FVector(FS)));
+			if (i % 9 == 0 && FMath::Abs(FX - TrailCenterX) > 190.0)
+			{
+				ShrubTfs.Add(FTransform(AlignRotatorToSphereUp(FP, Rng.FRandRange(0.0f, 360.0f)), FP, FVector(Rng.FRandRange(0.48f, 0.90f))));
+			}
 		}
 
-		for (int32 i = 0; i < 480; ++i)
+		for (int32 i = 0; i < 340; ++i)
 		{
 			const double MX = Rng.FRandRange(-1250.0f, 1250.0f);
 			const double MY = Rng.FRandRange(-850.0f, 640.0f);
-			if (FVector2D(MX - 95.0, MY - 125.0).Size() < 26.0)
+			if (FVector2D(MX - 95.0, MY - 125.0).Size() < 34.0)
 			{
 				continue;
 			}
-			const FVector MP = SurfacePos(MX, MY, -0.05);
-			MossTfs.Add(FTransform(AlignRotatorToSphereUp(MP, Rng.FRandRange(0.0f, 360.0f)), MP, FVector(Rng.FRandRange(1.8f, 5.0f))));
+			const FVector MP = SurfacePos(MX, MY, -0.25);
+			MossTfs.Add(FTransform(AlignRotatorToSphereUp(MP, Rng.FRandRange(0.0f, 360.0f)), MP, FVector(Rng.FRandRange(1.8f, 4.2f))));
 		}
 
-		// Columnar Basalt Cliffs along valley ridges & framing the Karst Sinkhole Portal Arch at Y = +680..+920
+		// 4K Karst Cliff Escarpments (RK_03 = 4.95m) & Natural Forest Boulders (RK_01 = 1.83m) framing valley walls & Sinkhole Portal Arch
 		for (int32 Side = -1; Side <= 1; Side += 2)
 		{
-			for (int32 r = 0; r < 16; ++r)
+			for (int32 c = 0; c < 10; ++c)
 			{
-				const double RX = Side * Rng.FRandRange(580.0f, 1200.0f);
-				const double RY = -580.0 + r * 115.0 + Rng.FRandRange(-30.0f, 30.0f);
-				const FVector RP = SurfacePos(RX, RY, -14.0);
+				const double CX = Side * Rng.FRandRange(920.0f, 1480.0f);
+				const double CY = -620.0 + c * 155.0 + Rng.FRandRange(-35.0f, 35.0f);
+				const FVector CP = SurfacePos(CX, CY, -28.0);
+				KarstCliffTfs.Add(FTransform(
+					AlignRotatorToSphereUp(CP, (Side < 0 ? 85.0f : -85.0f) + Rng.FRandRange(-20.0f, 20.0f)),
+					CP,
+					FVector(Rng.FRandRange(0.90f, 1.35f))));
+			}
+			for (int32 r = 0; r < 14; ++r)
+			{
+				const double RX = Side * Rng.FRandRange(420.0f, 920.0f);
+				const double RY = -580.0 + r * 110.0 + Rng.FRandRange(-30.0f, 30.0f);
+				const FVector RP = SurfacePos(RX, RY, -16.0);
 				BasaltOutcropTfs.Add(FTransform(
 					AlignRotatorToSphereUp(RP, Rng.FRandRange(0.0f, 360.0f)),
 					RP,
-					FVector(Rng.FRandRange(2.4f, 4.4f), Rng.FRandRange(2.4f, 4.2f), Rng.FRandRange(3.0f, 5.8f))));
+					FVector(Rng.FRandRange(0.65f, 1.35f))));
 			}
-			// Moss-draped Sinkhole Portal Pillars framing the cave throat
-			const FVector PillarP = SurfacePos(Side * 340.0, 790.0, -18.0);
-			BasaltOutcropTfs.Add(FTransform(AlignRotatorToSphereUp(PillarP, Side * 28.0f), PillarP, FVector(3.2, 3.0, 5.4)));
-			const FVector ArchShoulderP = SurfacePos(Side * 210.0, 885.0, 40.0);
-			MossStoneTfs.Add(FTransform(AlignRotatorToSphereUp(ArchShoulderP, Side * 45.0f), ArchShoulderP, FVector(3.6, 3.4, 2.8)));
+			// Dramatic 4K Karst Limestone Cliff Pillars framing the Sinkhole Portal Throat (Y = 780..910)
+			const FVector PortalCliffP = SurfacePos(Side * 410.0, 820.0, -35.0);
+			KarstCliffTfs.Add(FTransform(AlignRotatorToSphereUp(PortalCliffP, Side < 0 ? 55.0f : -55.0f), PortalCliffP, FVector(1.05, 1.05, 1.20)));
+			const FVector PortalBoulderP = SurfacePos(Side * 250.0, 760.0, -22.0);
+			MossStoneTfs.Add(FTransform(AlignRotatorToSphereUp(PortalBoulderP, Side * 35.0f), PortalBoulderP, FVector(0.75, 0.75, 0.85)));
 		}
 
 		// Landmark Covered Bark-Tunnel Micro-Dungeon at (X = +95, Y = +125 cm) right off the trail:
-		// Exact triangle-grounded 1:1 Polytrichum Moss bamboo-forest + Two-Sided Wooden Bark Cavern Canopy (2.25 cm clearance)
+		// Centered 4K Bark Arch (`FL_03`: 46.5 x 20.4 x 8.8 cm, bottom z_min = -3.69 cm -> placed at +3.55 cm with ScaleZ=0.32 gives exact 2.37 cm ceiling clearance!)
 		const FVector MDFloor = SurfacePos(95.0, 125.0, 0.0);
-		const FVector MDRoof = SurfacePos(95.0, 125.5, 2.25);
-		const FVector MDLeftWall = SurfacePos(76.0, 125.0, 0.3);
-		const FVector MDRightWall = SurfacePos(114.0, 125.0, 0.3);
-		const FRotator FlippedBarkRoofRot = (FQuat(AlignRotatorToSphereUp(MDRoof, 90.0f)) * FQuat(FVector::ForwardVector, PI)).Rotator();
-		BarkTfs.Add(FTransform(FlippedBarkRoofRot, SurfacePos(95.0, 125.5, 2.20), FVector(2.35, 2.75, 0.45)));
-		BarkTfs.Add(FTransform(AlignRotatorToSphereUp(MDLeftWall, 6.0f), MDLeftWall, FVector(1.0, 0.75, 1.45)));
-		BarkTfs.Add(FTransform(AlignRotatorToSphereUp(MDRightWall, -6.0f), MDRightWall, FVector(1.0, 0.75, 1.45)));
+		const FVector MDRoof = SurfacePos(95.0, 124.5, 3.55);
+		const FVector MDLeftWall = SurfacePos(79.0, 124.5, 0.8);
+		const FVector MDRightWall = SurfacePos(111.0, 124.5, 0.8);
+		BarkTfs.Add(FTransform(AlignRotatorToSphereUp(MDRoof, 0.0f), MDRoof, FVector(1.65, 1.65, 0.32)));
+		BarkTfs.Add(FTransform(AlignRotatorToSphereUp(MDLeftWall, 6.0f), MDLeftWall, FVector(0.55, 1.35, 0.55)));
+		BarkTfs.Add(FTransform(AlignRotatorToSphereUp(MDRightWall, -6.0f), MDRightWall, FVector(0.55, 1.35, 0.55)));
 
-		for (int32 mx = -4; mx <= 4; ++mx)
+		for (int32 mx = -3; mx <= 3; ++mx)
 		{
-			for (int32 my = -4; my <= 4; ++my)
+			for (int32 my = -3; my <= 3; ++my)
 			{
-				const double OffX = 95.0 + mx * 2.5;
-				const double OffY = 125.0 + my * 2.5;
-				// Leave tiny central micro-glade open so the 8.5mm Ant, Symbiont, Beetle & 6mm Dewdrop are crystal clear!
-				if (FVector2D(OffX - 94.6, OffY - 124.5).Size() < 3.4)
+				const double OffX = 95.0 + mx * 3.8;
+				const double OffY = 125.0 + my * 3.8;
+				// Leave central micro-glade open so the 8.5mm Ant, Symbiont, Beetle & 6mm Dewdrop are crystal clear!
+				if (FVector2D(OffX - 94.7, OffY - 124.2).Size() < 5.0)
 				{
 					continue;
 				}
-				const FVector TinyMossP = SurfacePos(OffX, OffY, -0.04);
-				MossTfs.Add(FTransform(AlignRotatorToSphereUp(TinyMossP, (mx * 41 + my * 73) % 360), TinyMossP, FVector(0.85)));
+				const FVector TinyMossP = SurfacePos(OffX, OffY, -0.05);
+				MossTfs.Add(FTransform(AlignRotatorToSphereUp(TinyMossP, (mx * 41 + my * 73) % 360), TinyMossP, FVector(0.62)));
 			}
 		}
 
@@ -2096,6 +2722,15 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 		{
 			MicroDungeon->SetActorLabel(TEXT("WS01_BM01_BarkCrevice_MicroDungeonCeiling"));
 			MicroDungeon->InteriorClearanceHeightCm = 2.4f;
+			// Soft dappled macro-crevice bounce light (Laowa 24mm Probe natural fill inside the shaded 2.37cm bark tunnel)
+			auto* MicroFill = NewObject<UPointLightComponent>(MicroDungeon, TEXT("MicroCreviceBounceFill"));
+			MicroFill->SetupAttachment(MicroDungeon->GetRootComponent());
+			MicroFill->SetRelativeLocation(FVector(0.0f, -1.5f, 0.6f));
+			MicroFill->SetLightColor(FLinearColor(0.86f, 0.96f, 0.74f));
+			MicroFill->SetIntensity(14.0f);
+			MicroFill->SetAttenuationRadius(34.0f);
+			MicroFill->SetCastShadows(false);
+			MicroFill->RegisterComponent();
 		}
 
 		SpawnDynamicSpecimen(World, TEXT("CR_03"), SurfacePos(93.9, 124.3, 0.02), -45.0f, true, TEXT("WS01_BM01_Eureka_CarpenterAnt_CR03"));
@@ -2271,46 +2906,74 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 
 		// 4. BM_09 Upwelling Freshwater Waterlily Wetland (Y = +2,350 .. +4,050 cm, Water Surface Alt = -122 cm)
 		TArray<FTransform> WaterlilyTfs;
-		for (int32 WIdx = 0; WIdx < 135; ++WIdx)
+		for (int32 WIdx = 0; WIdx < 115; ++WIdx)
 		{
 			const double Ang = WIdx * 2.39996; // Golden-angle natural phyllotaxis across the spring pond!
-			const double Rad = 45.0 + FMath::Sqrt(static_cast<double>(WIdx) / 135.0) * 720.0;
+			const double Rad = 55.0 + FMath::Sqrt(static_cast<double>(WIdx) / 115.0) * 690.0;
 			const double WX = FMath::Cos(Ang) * Rad;
 			const double WY = 3100.0 + FMath::Sin(Ang) * Rad;
-			// Float lush green waterlily rosettes cleanly ON TOP of the -122.0 cm water surface (compensating spherical chord sagitta)
-			const FVector PadPos = CrustPositionOn10KmSphere(WX, WY, -120.1);
-			const double PadScale = (WIdx % 6 == 0) ? 1.25 : Rng.FRandRange(2.8f, 5.2f);
+			// True-scale 4K alpha-masked floating waterlily rosettes (FL_05 = 60 cm at 1.0x -> 38~72 cm lush floating rosettes above -122 cm water!)
+			const FVector PadPos = CrustPositionOn10KmSphere(WX, WY, -120.7);
+			const double PadScale = (WIdx % 5 == 0) ? 0.68 : Rng.FRandRange(0.65f, 1.18f);
 			WaterlilyTfs.Add(FTransform(
 				AlignRotatorToSphereUp(PadPos, Rng.FRandRange(0.0f, 360.0f)),
 				PadPos,
-				FVector(PadScale, PadScale, 1.85)));
+				FVector(PadScale, PadScale, PadScale * 0.44)));
 		}
 
-		// Grounded Mossy Wetland Boulders (anchored solidly into the pond bed & shoreline — ZERO floating rocks!) + Waterside Grove
-		for (int32 s = 0; s < 56; ++s)
+		// Grounded Single-Hero 4K Mossy Wetland Boulders (RK_02 = 300 cm at 1.0x -> 0.35..0.78x sunk firmly into shoreline & pond bed!)
+		for (int32 s = 0; s < 44; ++s)
 		{
-			const double Ang = (s / 56.0) * TWO_PI;
-			const double Rad = (s % 5 == 0) ? Rng.FRandRange(220.0f, 520.0f) : Rng.FRandRange(640.0f, 1080.0f);
+			const double Ang = (s / 44.0) * TWO_PI;
+			const double Rad = (s % 6 == 0) ? Rng.FRandRange(240.0f, 480.0f) : Rng.FRandRange(640.0f, 1040.0f);
 			const double SX = FMath::Cos(Ang) * Rad;
 			const double SY = 3100.0 + FMath::Sin(Ang) * Rad;
-			// Anchor EVERY wetland boulder cluster deep into the slope/pond-bed so outer sub-rocks never hover!
-			const FVector SPt = SurfacePos(SX, SY, -16.0);
-			const double BScale = (Rad < 560.0) ? Rng.FRandRange(3.2f, 4.8f) : Rng.FRandRange(1.8f, 3.6f);
-			MossStoneTfs.Add(FTransform(AlignRotatorToSphereUp(SPt, Rng.FRandRange(0.0f, 360.0f)), SPt, FVector(BScale, BScale, BScale * 1.15)));
+			const FVector SPt = SurfacePos(SX, SY, -22.0);
+			const double BScale = (Rad < 560.0) ? Rng.FRandRange(0.45f, 0.78f) : Rng.FRandRange(0.35f, 0.72f);
+			MossStoneTfs.Add(FTransform(AlignRotatorToSphereUp(SPt, Rng.FRandRange(0.0f, 360.0f)), SPt, FVector(BScale, BScale, BScale * 0.92)));
 
 			if (Rad >= 620.0)
 			{
-				const FVector ShorePos = SurfacePos(SX * 1.06, 3100.0 + (SY - 3100.0) * 1.06, -0.3);
-				FernTfs.Add(FTransform(AlignRotatorToSphereUp(ShorePos, Rng.FRandRange(0.0f, 360.0f)), ShorePos, FVector(Rng.FRandRange(1.6f, 3.0f))));
-				MossTfs.Add(FTransform(AlignRotatorToSphereUp(ShorePos, Rng.FRandRange(0.0f, 360.0f)), ShorePos, FVector(Rng.FRandRange(2.5f, 5.2f))));
-				if (s % 6 == 0)
+				const FVector ShorePos = SurfacePos(SX * 1.05, 3100.0 + (SY - 3100.0) * 1.05, -1.5);
+				FernTfs.Add(FTransform(AlignRotatorToSphereUp(ShorePos, Rng.FRandRange(0.0f, 360.0f)), ShorePos, FVector(Rng.FRandRange(0.55f, 1.05f))));
+				MossTfs.Add(FTransform(AlignRotatorToSphereUp(ShorePos, Rng.FRandRange(0.0f, 360.0f)), ShorePos, FVector(Rng.FRandRange(2.0f, 4.2f))));
+				if (s % 4 == 0)
 				{
-					const FVector BankTreePos = SurfacePos(SX * 1.18, 3100.0 + (SY - 3100.0) * 1.18, -4.0);
-					StumpTfs.Add(FTransform(AlignRotatorToSphereUp(BankTreePos, s * 37.0f), BankTreePos, FVector(2.2, 2.2, 3.2)));
+					const FVector ShrubShorePos = SurfacePos(SX * 1.12, 3100.0 + (SY - 3100.0) * 1.12, -4.0);
+					ShrubTfs.Add(FTransform(AlignRotatorToSphereUp(ShrubShorePos, s * 41.0f), ShrubShorePos, FVector(Rng.FRandRange(0.52f, 0.95f))));
+				}
+				if (s % 5 == 0)
+				{
+					const FVector PineBankPos = SurfacePos(SX * 1.18, 3100.0 + (SY - 3100.0) * 1.18, -4.0);
+					PineTfs.Add(FTransform(AlignRotatorToSphereUp(PineBankPos, s * 37.0f), PineBankPos, FVector(Rng.FRandRange(1.4f, 2.6f))));
 				}
 			}
 		}
 
+		if (CanopyTreeMesh)
+		{
+			SpawnHismCluster(World, TEXT("WS01_BM01_CanopyBroadleafOaks_TR01_HISM"), CanopyTreeMesh, CanopyTreeTfs);
+		}
+		if (PineTreeMesh)
+		{
+			SpawnHismCluster(World, TEXT("WS01_BM01_ForestRedPines_TR02_HISM"), PineTreeMesh, PineTfs);
+		}
+		if (RootArchMesh)
+		{
+			SpawnHismCluster(World, TEXT("WS01_BM01_GnarledRootArches_TR03_HISM"), RootArchMesh, RootArchTfs);
+		}
+		if (FallenLogMesh)
+		{
+			SpawnHismCluster(World, TEXT("WS01_BM01_FallenMossLogs_TR04_HISM"), FallenLogMesh, FallenLogTfs);
+		}
+		if (ShrubMesh)
+		{
+			SpawnHismCluster(World, TEXT("WS01_BM01_WoodlandShrubs_FL06_HISM"), ShrubMesh, ShrubTfs);
+		}
+		if (KarstCliffMesh)
+		{
+			SpawnHismCluster(World, TEXT("WS01_BM07_KarstCliffEscarpments_RK03_HISM"), KarstCliffMesh, KarstCliffTfs);
+		}
 		SpawnHismCluster(World, TEXT("WS01_BM01_OakStumps_HISM"), OakStumpMesh, StumpTfs);
 		SpawnHismCluster(World, TEXT("WS01_BM01_WoodlandFerns_HISM"), FernMesh, FernTfs);
 		SpawnHismCluster(World, TEXT("WS01_BM01_PolytrichumMoss_HISM"), MossCarpetMesh, MossTfs);
@@ -2408,27 +3071,45 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 		UStaticMesh* FernMesh = MeshByCode.FindRef(TEXT("FL_02"));
 		UStaticMesh* MossMesh = MeshByCode.FindRef(TEXT("FL_01"));
 		UStaticMesh* StumpMesh = MeshByCode.FindRef(TEXT("FL_04"));
+		UStaticMesh* CanopyMesh = MeshByCode.FindRef(TEXT("TR_01"));
+		UStaticMesh* PineMesh = MeshByCode.FindRef(TEXT("TR_02"));
 		UStaticMesh* CalciteMesh = MeshByCode.FindRef(TEXT("MN_01"));
 		UStaticMesh* StalactiteMesh = MeshByCode.FindRef(TEXT("MN_04"));
 		UStaticMesh* BarkMesh = MeshByCode.FindRef(TEXT("FL_03"));
 
+		if (CanopyMesh)
+		{
+			TArray<FTransform> Trees = {
+				FTransform(AlignRotatorToSphereUp(CrustPositionOn10KmSphere(-420.0, 420.0, -5.0), 35.0f), CrustPositionOn10KmSphere(-420.0, 420.0, -5.0), FVector(1.65, 1.65, 1.85)),
+				FTransform(AlignRotatorToSphereUp(CrustPositionOn10KmSphere(440.0, 430.0, -5.0), -50.0f), CrustPositionOn10KmSphere(440.0, 430.0, -5.0), FVector(1.60, 1.60, 1.80))
+			};
+			SpawnHismCluster(SandboxWorld, TEXT("Sandbox_CanopyOaks_TR01"), CanopyMesh, Trees);
+		}
+		if (PineMesh)
+		{
+			TArray<FTransform> Pines = {
+				FTransform(AlignRotatorToSphereUp(CrustPositionOn10KmSphere(-320.0, 180.0, -3.0), 15.0f), CrustPositionOn10KmSphere(-320.0, 180.0, -3.0), FVector(1.75)),
+				FTransform(AlignRotatorToSphereUp(CrustPositionOn10KmSphere(330.0, 190.0, -3.0), -25.0f), CrustPositionOn10KmSphere(330.0, 190.0, -3.0), FVector(1.85))
+			};
+			SpawnHismCluster(SandboxWorld, TEXT("Sandbox_RedPines_TR02"), PineMesh, Pines);
+		}
 		if (StumpMesh)
 		{
 			TArray<FTransform> Stumps = {
-				FTransform(AlignRotatorToSphereUp(CrustPositionOn10KmSphere(-220.0, 260.0), 25.0f), CrustPositionOn10KmSphere(-220.0, 260.0), FVector(1.4)),
-				FTransform(AlignRotatorToSphereUp(CrustPositionOn10KmSphere(240.0, 260.0), -40.0f), CrustPositionOn10KmSphere(240.0, 260.0), FVector(1.4))
+				FTransform(AlignRotatorToSphereUp(CrustPositionOn10KmSphere(-220.0, 260.0, -8.0), 25.0f), CrustPositionOn10KmSphere(-220.0, 260.0, -8.0), FVector(0.88)),
+				FTransform(AlignRotatorToSphereUp(CrustPositionOn10KmSphere(240.0, 260.0, -8.0), -40.0f), CrustPositionOn10KmSphere(240.0, 260.0, -8.0), FVector(0.88))
 			};
 			SpawnHismCluster(SandboxWorld, TEXT("Sandbox_OakStumps_FL04"), StumpMesh, Stumps);
 		}
 		if (FernMesh)
 		{
 			TArray<FTransform> Ferns;
-			Ferns.Add(FTransform(AlignRotatorToSphereUp(CrustPositionOn10KmSphere(0.0, 140.0), 0.0f), CrustPositionOn10KmSphere(0.0, 140.0), FVector::OneVector));
+			Ferns.Add(FTransform(AlignRotatorToSphereUp(CrustPositionOn10KmSphere(0.0, 140.0, -1.5), 0.0f), CrustPositionOn10KmSphere(0.0, 140.0, -1.5), FVector(0.65)));
 			for (int32 i = 0; i < 24; ++i)
 			{
 				const double A = (i / 24.0) * TWO_PI;
-				const FVector P = CrustPositionOn10KmSphere(FMath::Cos(A) * 340.0, 140.0 + FMath::Sin(A) * 340.0);
-				Ferns.Add(FTransform(AlignRotatorToSphereUp(P, i * 31.0f), P, FVector(1.5)));
+				const FVector P = CrustPositionOn10KmSphere(FMath::Cos(A) * 340.0, 140.0 + FMath::Sin(A) * 340.0, -1.5);
+				Ferns.Add(FTransform(AlignRotatorToSphereUp(P, i * 31.0f), P, FVector(0.82)));
 			}
 			SpawnHismCluster(SandboxWorld, TEXT("Sandbox_Station1_ForegroundFern_FL02"), FernMesh, Ferns);
 		}
@@ -2437,8 +3118,8 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 			TArray<FTransform> Mosses;
 			for (int32 i = 0; i < 40; ++i)
 			{
-				const FVector P = CrustPositionOn10KmSphere(-180.0 + (i % 8) * 50.0, 80.0 + (i / 8) * 45.0);
-				Mosses.Add(FTransform(AlignRotatorToSphereUp(P, i * 47.0f), P, FVector(1.8)));
+				const FVector P = CrustPositionOn10KmSphere(-180.0 + (i % 8) * 50.0, 80.0 + (i / 8) * 45.0, -0.2);
+				Mosses.Add(FTransform(AlignRotatorToSphereUp(P, i * 47.0f), P, FVector(2.2)));
 			}
 			SpawnHismCluster(SandboxWorld, TEXT("Sandbox_MossCarpet_FL01"), MossMesh, Mosses);
 		}
@@ -2487,7 +3168,7 @@ bool UTerraEditorPipelineLibrary::BuildVerticalSliceAndDevSandboxMaps()
 		if (BarkMesh)
 		{
 			TArray<FTransform> BarkRoof = {
-				FTransform(AlignRotatorToSphereUp(CrustPositionOn10KmSphere(130.0, 150.0, 2.2), 90.0f), CrustPositionOn10KmSphere(130.0, 150.0, 2.2), FVector(1.2))
+				FTransform(AlignRotatorToSphereUp(CrustPositionOn10KmSphere(130.0, 150.0, 3.45), 0.0f), CrustPositionOn10KmSphere(130.0, 150.0, 3.45), FVector(1.5, 1.5, 0.32))
 			};
 			SpawnHismCluster(SandboxWorld, TEXT("Sandbox_Station3_MicroDungeonBarkRoof_FL03"), BarkMesh, BarkRoof);
 		}
@@ -2567,17 +3248,35 @@ int32 UTerraEditorPipelineLibrary::CaptureVisualPlaytestTourScreenshots(const FS
 	{
 		VtSyncAsync->Set(0, ECVF_SetByCode);
 	}
+	// Disable 12-frame SkyLight RealTimeCapture time-slicing so all 6 SkyAtmosphere cubemap faces + SH irradiance convolve in Frame 0!
+	IConsoleVariable* SkyTimeSliceCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SkyLight.RealTimeReflectionCapture.TimeSlice"));
+	const int32 SavedSkyTimeSlice = SkyTimeSliceCVar ? SkyTimeSliceCVar->GetInt() : 1;
+	if (SkyTimeSliceCVar)
+	{
+		SkyTimeSliceCVar->Set(0, ECVF_SetByCode);
+	}
 	FlushRenderingCommands();
 
 	FGisHeightSampler GisDem;
 	GisDem.LoadFromSavedTerrain();
+
+	AStaticMeshActor* TerrainOnlyActor = nullptr;
+	for (TActorIterator<AStaticMeshActor> It(World); It; ++It)
+	{
+		if (It->GetActorLabel().Contains(TEXT("SphericalTerrainCrust")))
+		{
+			TerrainOnlyActor = *It;
+			break;
+		}
+	}
 
 	auto SurfacePos = [&](double XCm, double YCm, double ExtraHeightCm) -> FVector
 	{
 		const FVector RayStart = CrustPositionOn10KmSphere(XCm, YCm, 460.0);
 		const FVector RayEnd = CrustPositionOn10KmSphere(XCm, YCm, -780.0);
 		FHitResult Hit;
-		if (World->LineTraceSingleByChannel(Hit, RayStart, RayEnd, ECC_Visibility))
+		FCollisionQueryParams QP(SCENE_QUERY_STAT(TerraTourTerrainTrace), true);
+		if (TerrainOnlyActor && TerrainOnlyActor->ActorLineTraceSingle(Hit, RayStart, RayEnd, ECC_Visibility, QP))
 		{
 			return Hit.ImpactPoint + Hit.ImpactPoint.GetSafeNormal() * ExtraHeightCm;
 		}
@@ -2590,7 +3289,8 @@ int32 UTerraEditorPipelineLibrary::CaptureVisualPlaytestTourScreenshots(const FS
 		const FVector RayStart = CrustPositionOn10KmSphere(XCm, YCm, -325.0);
 		const FVector RayEnd = CrustPositionOn10KmSphere(XCm, YCm, -780.0);
 		FHitResult Hit;
-		if (World->LineTraceSingleByChannel(Hit, RayStart, RayEnd, ECC_Visibility))
+		FCollisionQueryParams QP(SCENE_QUERY_STAT(TerraTourCaveTrace), true);
+		if (TerrainOnlyActor && TerrainOnlyActor->ActorLineTraceSingle(Hit, RayStart, RayEnd, ECC_Visibility, QP))
 		{
 			return Hit.ImpactPoint + Hit.ImpactPoint.GetSafeNormal() * ExtraHeightCm;
 		}
@@ -2612,9 +3312,13 @@ int32 UTerraEditorPipelineLibrary::CaptureVisualPlaytestTourScreenshots(const FS
 	Cap->bCaptureEveryFrame = false;
 	Cap->bCaptureOnMovement = false;
 	Cap->bAlwaysPersistRenderingState = true;
+	Cap->bOverrideVirtualTextureThrottle = true; // Synchronously upload 100% of 4K SVT Mip-0 tiles (no blurry VT root-page pop-in!)
 	Cap->FOVAngle = 78.0f;
 	Cap->ShowFlags.SetAtmosphere(true);
 	Cap->ShowFlags.SetCloud(true);
+	Cap->ShowFlags.SetSkyLighting(true);
+	Cap->ShowFlags.SetFog(true);
+	Cap->ShowFlags.SetVolumetricFog(true);
 	Cap->ShowFlags.SetGlobalIllumination(true);
 	Cap->ShowFlags.SetLumenGlobalIllumination(true);
 	Cap->ShowFlags.SetLumenReflections(true);
@@ -2624,17 +3328,21 @@ int32 UTerraEditorPipelineLibrary::CaptureVisualPlaytestTourScreenshots(const FS
 	Cap->PostProcessSettings.bOverride_ReflectionMethod = true;
 	Cap->PostProcessSettings.ReflectionMethod = EReflectionMethod::Lumen;
 	Cap->PostProcessSettings.bOverride_AutoExposureMethod = true;
-	Cap->PostProcessSettings.AutoExposureMethod = AEM_Basic;
+	Cap->PostProcessSettings.AutoExposureMethod = AEM_Histogram;
 	Cap->PostProcessSettings.bOverride_AutoExposureMinBrightness = true;
-	Cap->PostProcessSettings.AutoExposureMinBrightness = -6.0f;
+	Cap->PostProcessSettings.AutoExposureMinBrightness = -5.0f;
 	Cap->PostProcessSettings.bOverride_AutoExposureMaxBrightness = true;
 	Cap->PostProcessSettings.AutoExposureMaxBrightness = 14.0f;
 	Cap->PostProcessSettings.bOverride_AutoExposureSpeedUp = true;
 	Cap->PostProcessSettings.AutoExposureSpeedUp = 20.0f;
 	Cap->PostProcessSettings.bOverride_AutoExposureSpeedDown = true;
 	Cap->PostProcessSettings.AutoExposureSpeedDown = 20.0f;
+	Cap->PostProcessSettings.bOverride_LocalExposureHighlightContrastScale = true;
+	Cap->PostProcessSettings.LocalExposureHighlightContrastScale = 0.78f;
+	Cap->PostProcessSettings.bOverride_LocalExposureShadowContrastScale = true;
+	Cap->PostProcessSettings.LocalExposureShadowContrastScale = 0.68f;
 	Cap->PostProcessSettings.bOverride_AutoExposureBias = true;
-	Cap->PostProcessSettings.AutoExposureBias = 0.7f;
+	Cap->PostProcessSettings.AutoExposureBias = -0.30f;
 	CamHost->SetRootComponent(Cap);
 	Cap->RegisterComponent();
 
@@ -2652,31 +3360,31 @@ int32 UTerraEditorPipelineLibrary::CaptureVisualPlaytestTourScreenshots(const FS
 	const double GrottoX2 = EvaluateKarstCaveCenterXCm(1650.0);
 
 	const TArray<FTourShot> Shots = {
-		// Shot 1: Notch 1 (1.70 m) Spawn Outlook across lush BM_01 Forest Valley toward Towering Oak Trunks & Sinkhole Portal
+		// Shot 1: Notch 1 (1.70 m) Spawn Outlook across lush 4K BM_01 Forest Canopy Valley toward Gnarled Oaks, Sunbeams & Karst Cliff Sinkhole
 		{
 			TEXT("01_BM01_Forest_Notch1_170cm.png"),
 			SurfacePos(0.0, -240.0, 170.0),
-			SurfacePos(10.0, 420.0, 85.0),
+			SurfacePos(8.0, 420.0, 145.0),
 			78.0f,
-			0.75f,
+			-0.42f,
 			10.0f
 		},
-		// Shot 2: Notch 2 (18 cm) Meso View under Woodland Fern Fronds looking across Mossy Forest Glade & Old-Growth Oak Stump
+		// Shot 2: Notch 2 (18 cm) Meso View across 4K Alpha-Cutout Fern Glade, Displaced Mossy Soil, Ancient Oak Stump & Leafy Canopy
 		{
 			TEXT("02_BM01_FernCanopy_Notch2_18cm.png"),
-			SurfacePos(-60.0, -55.0, 22.0),
-			SurfacePos(-175.0, 20.0, 38.0),
-			75.0f,
-			0.75f,
+			SurfacePos(-36.0, -98.0, 26.0),
+			SurfacePos(-175.0, 20.0, 48.0),
+			76.0f,
+			-0.38f,
 			1.5f
 		},
 		// Shot 3: Notch 4 (7 mm) Inside Covered Bark-Tunnel Micro-Dungeon looking at 8.5mm Ant, 7mm Beetle, 6mm Dewdrop & Moss Forest
 		{
 			TEXT("03_BM01_MicroDungeon_Notch4_7mm.png"),
-			SurfacePos(94.5, 121.4, 0.72),
-			SurfacePos(94.8, 125.0, 0.36),
+			SurfacePos(94.6, 121.8, 0.70),
+			SurfacePos(94.8, 124.7, 0.30),
 			66.0f,
-			0.95f,
+			0.15f,
 			0.05f
 		},
 		// Shot 4: BM_07 Enclosed S-Bend Subterranean Karst Grotto lit by 525nm cyan-green Mycena colonies, Stalactites & Calcite Druses
@@ -2685,16 +3393,16 @@ int32 UTerraEditorPipelineLibrary::CaptureVisualPlaytestTourScreenshots(const FS
 			CaveFloorPos(GrottoX1 - 45.0, 1280.0, 145.0),
 			CaveFloorPos(GrottoX2 + 30.0, 1650.0, 75.0),
 			80.0f,
-			1.05f,
+			0.75f,
 			5.0f
 		},
 		// Shot 5: BM_09 Freshwater Waterlily Wetland Pond (IOR 1.333 refractive spring water, floating waterlilies & grounded mossy boulders)
 		{
 			TEXT("05_BM09_WaterlilyWetland_Pond.png"),
 			CrustPositionOn10KmSphere(-75.0, 2610.0, -82.0),
-			CrustPositionOn10KmSphere(15.0, 3020.0, -121.0),
+			CrustPositionOn10KmSphere(15.0, 3020.0, -112.0),
 			78.0f,
-			0.75f,
+			-0.35f,
 			10.0f
 		},
 		// Shot 6: M-Key Stratospheric Orbital Globe Camera (+15 km looking at Small Earth curved atmosphere & limb)
@@ -2703,7 +3411,7 @@ int32 UTerraEditorPipelineLibrary::CaptureVisualPlaytestTourScreenshots(const FS
 			FVector(0.0, -1450000.0, 1850000.0),
 			FVector(0.0, 0.0, 450000.0),
 			64.0f,
-			0.65f,
+			0.55f,
 			10.0f
 		}
 	};
@@ -2720,8 +3428,8 @@ int32 UTerraEditorPipelineLibrary::CaptureVisualPlaytestTourScreenshots(const FS
 		Cap->FOVAngle = Shot.FOV;
 		Cap->PostProcessSettings.AutoExposureBias = Shot.ExposureBias;
 
-		// 6 synchronous passes so SVT Virtual Texture feedback pages, Lumen GI, and EV100 exposure fully converge!
-		for (int32 WarmIdx = 0; WarmIdx < 6; ++WarmIdx)
+		// 8 synchronous passes so RealTime SkyLight SH irradiance, SVT Mip-0 tiles, Lumen GI, and EV100 exposure fully converge!
+		for (int32 WarmIdx = 0; WarmIdx < 8; ++WarmIdx)
 		{
 			Cap->CaptureScene();
 			FlushRenderingCommands();
@@ -2732,6 +3440,10 @@ int32 UTerraEditorPipelineLibrary::CaptureVisualPlaytestTourScreenshots(const FS
 		++Captured;
 	}
 	GNearClippingPlane = SavedNearClip;
+	if (SkyTimeSliceCVar)
+	{
+		SkyTimeSliceCVar->Set(SavedSkyTimeSlice, ECVF_SetByCode);
+	}
 
 	CamHost->Destroy();
 	UE_LOG(LogTerraEditorPipeline, Display, TEXT("Captured %d Metal SM6 visual playtest screenshots to %s"), Captured, *OutDir);

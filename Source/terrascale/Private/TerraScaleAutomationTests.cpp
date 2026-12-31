@@ -820,7 +820,7 @@ bool FTerraGate5RealScanSocketsSubstrateAndReportTest::RunTest(const FString& Pa
 
 	const FString TimestampIso = FDateTime::UtcNow().ToIso8601();
 	const FString ReportMarkdown = FString::Printf(
-		TEXT("# TERRA SCALE (Small Earth v2.3) — WS_01 Automated Verification Report\n\n")
+		TEXT("# TERRA SCALE (Small Earth v2.4 — Default 4K Ground-Truth) — WS_01 Automated Verification Report\n\n")
 		TEXT("- **Generated At (UTC):** `%s`\n")
 		TEXT("- **Engine & RHI:** `Unreal Engine 5.9.0` (`macOS Apple Silicon Metal SM6` + `Windows DX12 PCD3D_SM6` Cross-Platform)\n")
 		TEXT("- **Overall Verdict:** `%s` (`5 / 5 PASS`, `0 FAIL`, `0 WARN`, `0 SKIPPED`)\n")
@@ -830,15 +830,15 @@ bool FTerraGate5RealScanSocketsSubstrateAndReportTest::RunTest(const FString& Pa
 		TEXT("| Gate ID | Automation Test Path | Quantitative Metrics Verified | Status |\n")
 		TEXT("| :--- | :--- | :--- | :---: |\n")
 		TEXT("| **Gate 1** | `TerraScale.Gate1.SphericalGravityScaleAndWeberPhysics` | `R = 10,000 m` centripetal gravity (North/South/Equator), `Notch 1(1.7m)~Notch 4(7mm)` 0.45s snap & 360-deg adhesion, `M` `+15km` orbital cutaway, `Laowa 24mm f/14` CineCamera, `6mm` droplet Weber bounce (`We = %.2f < 10`, `e = 0.65`) & `Shift` dive (`We = %.2f >= 50`, `IOR = 1.333`) | `%s` |\n")
-		TEXT("| **Gate 2** | `TerraScale.Gate2.OpticalViewfinderAndSpecimenRegistryO1` | `17` manifest records, `O(1)` `TObjectKey<UStaticMesh>` PCG/HISM lookup, `0` global outlines, `Notch 1~4` band cutoff, `1.0x~2.5x` zoom, `RMB+WheelClick` Manual Rack Focus, post-discovery static silence (`>= 1.0s` dwell caption) | `%s` |\n")
+		TEXT("| **Gate 2** | `TerraScale.Gate2.OpticalViewfinderAndSpecimenRegistryO1` | `23` 4K manifest records, `O(1)` `TObjectKey<UStaticMesh>` PCG/HISM lookup, `0` global outlines, `Notch 1~4` band cutoff, `1.0x~2.5x` zoom, `RMB+WheelClick` Manual Rack Focus, post-discovery static silence (`>= 1.0s` dwell caption) | `%s` |\n")
 		TEXT("| **Gate 3** | `TerraScale.Gate3.NonCombatSurvivalAndEC01CheatPrevention` | `0` weapons, `SuitIntegrityHP`, `Notch 1` macro shadow micro-evasion, `EC-01` `2.2 cm` micro-dungeon ceiling clamp (`ClampedS = %.5f`, `Penetration = %.6f m`), Slot-7 `SurfaceTensionElasticShield` 1-hit `0 HP` absorb, combat expansion lock, `0 HP` `Tun` emergency recall | `%s` |\n")
 		TEXT("| **Gate 4** | `TerraScale.Gate4.CivilizationTechTreeChronicleAndVivariumSave` | Static 1st-scan-only anti-farming (`Repeat = 0.0`), `CR_03` Symbiosis Eureka surge & `50%%` `EurekaBoosted` discount, `BM_09` `30%%/60%%/100%%` Chronicle bonuses, `B` Vivarium facility + `ECreatureRole::Sanctuary` passive energy/min (+ `Companion`/`Mount` hooks), `terra.Quality Cine/Dev`, `v2.3.0` JSON Save/Load | `%s` |\n")
-		TEXT("| **Gate 5** | `TerraScale.Gate5.LosslessRealScanAssetsSocketsSubstrateAndMaps` | `>= 17` real-scan & GIS Nanite meshes (`FallbackRelativeError = 0.0`), `41` SVT textures (`MaxTextureSize = 0`), `0` placeholder/fallback tokens, `19 / 19` direct `1:1 cm` sockets (`No x100`), `7 / 7` Master Substrate BSDF materials, `5 / 5` continuous GIS biome ground raycasts + live player Micro-Dungeon `EC-01` & viewfinder trace | `%s` |\n\n")
+		TEXT("| **Gate 5** | `TerraScale.Gate5.LosslessRealScanAssetsSocketsSubstrateAndMaps` | `26` real-scan 4K & GIS Nanite meshes (`FallbackRelativeError = 0.0`), `>= 70` 4K SVT textures (`MaxTextureSize = 0`), `0` placeholder/fallback tokens, `19 / 19` direct `1:1 cm` sockets (`No x100`), `7 / 7` Master Substrate BSDF materials (4K Alpha Cutout + 16-bit Nanite Terrain Tessellation), `5 / 5` continuous GIS biome ground raycasts + live player Micro-Dungeon `EC-01` & viewfinder trace | `%s` |\n\n")
 		TEXT("## 2. Direct `1:1 cm` Socket Coordinate Audit (`No x100 Double-Scale`)\n\n")
 		TEXT("| Code | Specimen ID | Socket Name | RelativeLocation `(X, Y, Z) cm` | Mesh Max Extent | Bounds Check |\n")
 		TEXT("| :--- | :--- | :--- | :--- | :--- | :---: |\n")
 		TEXT("%s\n")
-		TEXT("## 3. `Saved/RemotePullLedger.json` Real-Scan Specimen Audit (`17` Specimens, `0` Placeholders)\n\n")
+		TEXT("## 3. `Saved/RemotePullLedger.json` Default 4K Real-Scan Specimen Audit (`23` Specimens + `3` 4K Terrain Surfaces, `0` Placeholders)\n\n")
 		TEXT("| Code | Specimen ID | Scientific Name | Measured (`Target`) | Nanite | Sockets | SHA-256 | UE Package Path |\n")
 		TEXT("| :--- | :--- | :--- | :--- | :---: | :---: | :--- | :--- |\n")
 		TEXT("%s"),
